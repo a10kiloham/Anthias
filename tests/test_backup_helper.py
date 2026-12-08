@@ -412,7 +412,8 @@ def test_backup_excludes_half_finished_uploads(
         names = tar.getnames()
 
     assert not [n for n in names if n.endswith(path.basename(staged))]
-    assert [n for n in names if n.endswith('deadbeef.mp4')]
+    # Finished media is left out too: a backup carries no media files.
+    assert not [n for n in names if n.endswith('deadbeef.mp4')]
 
 
 # Backup/restore work off a whitelist of runtime state (settings, the
@@ -616,11 +617,11 @@ def test_extract_asset_refuses_path_outside_home(backup_home: str) -> None:
 
 
 def test_backup_ships_only_runtime_files(backup_home: str) -> None:
-    """A backup captures the runtime whitelist and nothing else. Config,
-    DB, default-asset manifest, db backups and assets are kept; the
-    SQLite sidecars, an SSL private key, the playback-stats log, an SSH
-    key an operator tucked under ~/.anthias, and a stray file are all
-    dropped."""
+    """A backup captures the runtime whitelist, minus media, and nothing
+    else. Config, DB, default-asset manifest and db backups are kept;
+    media files, the SQLite sidecars, an SSL private key, the
+    playback-stats log, an SSH key an operator tucked under ~/.anthias,
+    and a stray file are all dropped."""
     a = path.join(backup_home, '.anthias')
     kept = {
         path.join(a, 'anthias.conf'): b'[main]\n',
@@ -628,9 +629,10 @@ def test_backup_ships_only_runtime_files(backup_home: str) -> None:
         path.join(a, 'default_assets.yml'): b'assets: []\n',
         path.join(a, 'backups', 'dump.sqlite3'): b'DUMP',
         path.join(a, 'backups', 'dump.sqlite3.metadata'): b'{}',
-        path.join(backup_home, 'anthias_assets', 'clip.mp4'): b'VIDEO',
     }
     dropped = {
+        path.join(backup_home, 'anthias_assets', 'clip.mp4'): b'VIDEO',
+        path.join(backup_home, 'anthias_assets', 'sub', 'pic.jpg'): b'JPEG',
         path.join(a, 'anthias.db-wal'): b'WAL',
         path.join(a, 'anthias.db-shm'): b'SHM',
         path.join(a, 'anthias.db-journal'): b'JOURNAL',
@@ -659,6 +661,52 @@ def test_backup_ships_only_runtime_files(backup_home: str) -> None:
     for p in dropped:
         rel = path.relpath(p, backup_home)
         assert rel not in names, f'{rel} should NOT be in the backup'
+
+
+def test_backup_stays_small_whatever_the_media_library_holds(
+    backup_home: str,
+) -> None:
+    """The archive must not grow with the content library: a backup is
+    the settings and the database, not the media. The media store's
+    directory entry alone stays, empty, because recover() recognises an
+    Anthias archive by its top-level directories."""
+    media = path.join(backup_home, 'anthias_assets')
+    # Incompressible, so the size check cannot pass on gzip's account.
+    with open(path.join(media, 'big.mp4'), 'wb') as f:
+        f.write(os.urandom(4 * 1024 * 1024))
+    os.makedirs(path.join(media, 'nested'), exist_ok=True)
+    with open(path.join(media, 'nested', 'pic.webp'), 'wb') as f:
+        f.write(os.urandom(1024 * 1024))
+
+    archive = create_backup(name='no-media')
+    archive_path = path.join(backup_home, static_dir, archive)
+    with tarfile.open(archive_path) as tar:
+        names = tar.getnames()
+
+    assert 'anthias_assets' in names
+    assert not [n for n in names if n.startswith('anthias_assets/')]
+    assert path.getsize(archive_path) < 256 * 1024
+
+
+def test_restoring_a_media_free_backup_keeps_the_media_on_disk(
+    backup_home: str,
+) -> None:
+    """A backup without media restores onto a device that still has its
+    files: the restore must accept the archive and leave them alone."""
+    media_file = path.join(backup_home, 'anthias_assets', 'keep.mp4')
+    with open(media_file, 'wb') as f:
+        f.write(b'VIDEO')
+    archive = create_backup(name='restore-no-media')
+    archive_path = path.join(backup_home, static_dir, archive)
+    with tarfile.open(archive_path) as tar:
+        assert not [
+            n for n in tar.getnames() if n.startswith('anthias_assets/')
+        ]
+
+    recover(archive_path)
+
+    with open(media_file, 'rb') as f:
+        assert f.read() == b'VIDEO'
 
 
 def test_backup_never_walks_ssh_directory(backup_home: str) -> None:
@@ -866,7 +914,9 @@ def test_backup_is_portable_across_deployments(tmp_path: Path) -> None:
 
     assert (dst_home / '.anthias' / 'anthias.conf').is_file()
     assert (dst_home / '.anthias' / 'anthias.db').is_file()
-    assert (dst_home / 'anthias_assets' / 'clip.mp4').is_file()
+    # Media does not travel in a backup; the media store is still there.
+    assert (dst_home / 'anthias_assets').is_dir()
+    assert not (dst_home / 'anthias_assets' / 'clip.mp4').exists()
 
 
 def test_manifest_carries_no_deployment_identifier(backup_home: str) -> None:
@@ -884,7 +934,9 @@ def test_manifest_carries_no_deployment_identifier(backup_home: str) -> None:
         'anthias_version',
         'schema_version',
         'created_at',
+        'media',
     }
+    assert manifest['media'] is False
 
 
 # SQLite file-set consistency. The database is three files on disk —

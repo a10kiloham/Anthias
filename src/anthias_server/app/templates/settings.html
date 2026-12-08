@@ -386,7 +386,7 @@
     <header>
       <div>
         <h2>Backup & restore</h2>
-        <p class="settings-section__lede">Download a tarball of your settings and asset metadata, or recover from one.</p>
+        <p class="settings-section__lede">Download a small file with your settings, asset list, playlists and schedule, or recover from one. Media files (images and videos) are not included.</p>
       </div>
       <div class="settings-section__actions">
         <form method="post" action="{% url 'anthias_app:settings_backup' %}" class="inline m-0" id="backup-form">
@@ -456,7 +456,7 @@
         @change="restoreFile = $event.target.files.length ? $event.target.files[0].name : ''"
       >
       <p class="backup__restore-title"><i class="ti ti-alert-triangle" aria-hidden="true"></i> Restore <strong x-text="restoreFile"></strong>?</p>
-      <p class="settings-section__lede m-0">This replaces this device's settings, schedule and content with the ones in the backup.</p>
+      <p class="settings-section__lede m-0">This replaces this device's settings, asset list, playlists and schedule with the ones in the backup. Media files already on this device are kept; an asset whose file is missing has to be uploaded again.</p>
       <div class="app-floating">
         <input type="password" class="app-input" id="recover_keys_password" name="keys_password" placeholder=" " autocomplete="off">
         <label for="recover_keys_password">Keys password (only if the backup includes device keys)</label>

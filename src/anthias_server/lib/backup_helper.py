@@ -19,7 +19,6 @@ from os import getenv, listdir, makedirs, path, remove
 from typing import Any, Protocol
 
 from anthias_common import native
-from anthias_common.utils import STAGED_UPLOAD_DIR
 from anthias_common.version import get_anthias_release
 from anthias_server.lib import backup_paths
 
@@ -290,25 +289,24 @@ def _exclude_from_backup(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
     """Filter applied to every member as a backup archive is built.
 
     Ships only runtime state (see ``_is_runtime_member``); everything
-    else under the backed-up directories is dropped. Within the
-    whitelisted media store it also drops half-finished uploads:
-    ``tar.add`` recurses, and the asset dir holds several kinds of
-    in-progress file, each of which can be gigabytes of something nobody
-    finished sending — ``.uploads/<id>.part`` from the browser,
-    ``<upload_id>.tmp`` from the REST API, and ``.import-<hex>`` (plus
-    its ``.part``) from the content importer, which allows 5 GiB. All are
-    meaningless once restored, so they only inflate the archive.
+    else under the backed-up directories is dropped.
+
+    No media is shipped either. A backup holds the settings and the
+    database (assets, playlists, schedule), not the files those assets
+    point at: a content library runs to tens of gigabytes, which made
+    "Get backup" a download of the whole library. Only the media
+    store's own directory entry goes in, empty, because ``recover()``
+    recognises an Anthias archive by its top-level directories. A
+    restore therefore leaves the media already on the device alone, and
+    an asset whose file is not there has to be uploaded again. Archives
+    written before this, which do carry media, still restore in full.
     """
     if not _is_runtime_member(member.name):
         return None
 
     parts = member.name.split('/')
     if parts[0] in _ASSET_DIRS and len(parts) > 1:
-        if STAGED_UPLOAD_DIR in parts:
-            return None
-        leaf = parts[-1]
-        if leaf.endswith(('.tmp', '.part')) or leaf.startswith('.import-'):
-            return None
+        return None
     return member
 
 
@@ -419,6 +417,8 @@ def _build_manifest(device_keys: bool = False) -> dict[str, Any]:
     }
     if device_keys:
         manifest['device_keys'] = True
+    # Media files are never in the archive (see _exclude_from_backup).
+    manifest['media'] = False
     return manifest
 
 
