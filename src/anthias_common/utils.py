@@ -677,6 +677,16 @@ def json_dump(obj: Any) -> str:
     return json.dumps(obj, default=handler)
 
 
+def _stream_probe_log_msg(
+    ran: str, call_args: dict[str, Any], pid: int | None = None
+) -> str:
+    """Log line for the streaming reachability probe, in place of sh's
+    default, which prints the whole command and with it any login in
+    the stream URL."""
+    del ran, call_args
+    return f'<ffprobe stream reachability probe, pid {pid}>'
+
+
 def url_fails(url: str, verify_ssl: bool | None = None) -> bool:
     """
     If it is streaming
@@ -708,6 +718,9 @@ def url_fails(url: str, verify_ssl: bool | None = None) -> bool:
                 '-i',
                 url,
                 _timeout=15,
+                # sh logs the full command line at INFO. A camera URL
+                # carries its login, so give it a line without it.
+                _log_msg=_stream_probe_log_msg,
             )
         except sh.CommandNotFound:
             logger.warning(

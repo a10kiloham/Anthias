@@ -168,6 +168,26 @@ def test_rtsp_ffprobe_success_returns_false() -> None:
 
 
 @pytest.mark.django_db
+def test_rtsp_probe_log_line_leaves_the_stream_url_out() -> None:
+    """sh logs each command it starts at INFO, command line included.
+    A camera URL carries its login, so the probe supplies its own line."""
+    from anthias_common.utils import _stream_probe_log_msg
+
+    with patch('anthias_common.utils.sh.Command') as mock_command:
+        url_fails('rtsp://viewer:s3cret@10.0.0.5:8554/front')
+    kwargs = mock_command.return_value.call_args.kwargs
+    assert kwargs['_log_msg'] is _stream_probe_log_msg
+    line = _stream_probe_log_msg(
+        "/usr/bin/ffprobe -i 'rtsp://viewer:s3cret@10.0.0.5:8554/front'",
+        {},
+        42,
+    )
+    assert 's3cret' not in line
+    assert '10.0.0.5' not in line
+    assert '42' in line
+
+
+@pytest.mark.django_db
 def test_rtmp_ffprobe_nonzero_exit_returns_true() -> None:
     err = sh.ErrorReturnCode_1('ffprobe', b'', b'cannot open stream')
     with patch('anthias_common.utils.sh.Command') as mock_command:
