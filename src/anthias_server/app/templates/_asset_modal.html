@@ -157,6 +157,31 @@
                 :style="`width: ${uploadState === 'sending' ? uploadProgress : 100}%`"
                 :class="uploadState === 'processing' && 'upload-progress__fill--indeterminate'"></div>
             </div>
+            {% comment %} The whole batch, so files still waiting their
+               turn are visibly part of it. More can be dropped on the
+               page while it runs; they are added to the end. {% endcomment %}
+            <ul class="upload-queue" x-show="uploadQueue.length > 1" aria-label="Files in this upload">
+              <template x-for="(item, i) in uploadQueue" :key="i">
+                <li class="upload-queue__item" :class="`upload-queue__item--${item.status}`">
+                  <i class="ti" aria-hidden="true" :class="{
+                    'ti-clock': item.status === 'queued',
+                    'ti-cloud-upload': item.status === 'uploading',
+                    'ti-check': item.status === 'done',
+                    'ti-ban': item.status === 'skipped',
+                    'ti-alert-triangle': item.status === 'failed',
+                  }"></i>
+                  <span class="upload-queue__name" x-text="item.name"></span>
+                  <span class="upload-queue__status" x-text="{
+                    queued: 'Waiting',
+                    uploading: 'Uploading',
+                    done: 'Done',
+                    skipped: 'Not added',
+                    failed: 'Failed',
+                  }[item.status]"></span>
+                </li>
+              </template>
+            </ul>
+            <p class="muted-label m-0 mt-2" x-show="uploadQueue.length > 0">Drop more files on the page to add them to this upload.</p>
           </div>
         </div>
         <div class="modal-card__footer">

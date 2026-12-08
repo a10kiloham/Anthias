@@ -726,6 +726,71 @@ describe('uploadFiles batch behaviour', () => {
   })
 })
 
+describe('adding files to a running batch', () => {
+  // Files picked or dropped while an upload is in flight used to be
+  // discarded, so dragging files in one after another uploaded only
+  // the first.
+  test('files added mid-batch are uploaded after the ones before them', async () => {
+    stubXhr([{ status: 200 }])
+    const app = window.homeApp()
+    app.mode = 'add'
+    const first = app.uploadFiles(fileInput('a.mp4', 'b.mp4'))
+    // The first request is out; the batch is now running.
+    expect(app.uploadState).toBe('sending')
+    await app.uploadFiles(fileInput('c.mp4', 'd.mp4'))
+
+    expect(app.uploadTotal).toBe(4)
+    expect(app.uploadQueue.map((item) => item.name)).toEqual([
+      'a.mp4',
+      'b.mp4',
+      'c.mp4',
+      'd.mp4',
+    ])
+    await first
+
+    expect(sends).toBe(4)
+    expect(toasts).toEqual([])
+    expect(app.uploadQueue).toEqual([])
+    expect(app.uploadState).toBeNull()
+    expect(app.mode).toBeNull()
+    expect(refreshes).toEqual(['refresh-assets'])
+  })
+
+  test('the list tracks each file through the batch', async () => {
+    stubXhr([
+      { status: 200 },
+      { status: 200, trigger: '{"toast":{"kind":"error","message":"no"}}' },
+      { transport: true },
+    ])
+    const app = window.homeApp()
+    const seen: string[][] = []
+    const realUploadOne = app.uploadOne.bind(app)
+    app.uploadOne = async (url, csrf, file) => {
+      seen.push(app.uploadQueue.map((item) => item.status))
+      return realUploadOne(url, csrf, file)
+    }
+    await app.uploadFiles(fileInput('ok.mp4', 'refused.mp4', 'cut.mp4', 'never.mp4'))
+
+    expect(seen).toEqual([
+      ['uploading', 'queued', 'queued', 'queued'],
+      ['done', 'uploading', 'queued', 'queued'],
+      ['done', 'skipped', 'uploading', 'queued'],
+    ])
+    // The transport failure stopped the batch before the fourth file.
+    expect(sends).toBe(3)
+  })
+
+  test('the file input is free again as soon as a batch starts', async () => {
+    stubXhr([{ status: 200 }])
+    const input = fileInput('a.mp4')
+    input.value = 'C:\\fakepath\\a.mp4'
+    const running = window.homeApp().uploadFiles(input)
+
+    expect(input.value).toBe('')
+    await running
+  })
+})
+
 // --- Page-wide drag and drop -------------------------------------------
 //
 // The gesture that has to work is "drag a video onto the asset list",

@@ -81,6 +81,15 @@ const DROP_BLOCKED_MESSAGE =
 
 type SectionKey = 'active' | 'inactive'
 
+// One file of an upload batch. `file` is what uploadFiles() sends when
+// its turn comes; `status` drives the batch list in the Add modal.
+type UploadQueueStatus = 'queued' | 'uploading' | 'done' | 'skipped' | 'failed'
+interface UploadQueueItem {
+  name: string
+  status: UploadQueueStatus
+  file: File
+}
+
 interface HomeAppData {
   mode: 'add' | 'edit' | null
   // Which pane of the Add modal is showing, and the "From URL" tab's
@@ -99,6 +108,10 @@ interface HomeAppData {
   uploadFileName: string
   uploadIndex: number
   uploadTotal: number
+  // Every file of the running batch, in upload order, with how far it
+  // has got. Shown as a list when the batch holds more than one file,
+  // so files that are still waiting their turn are visibly part of it.
+  uploadQueue: UploadQueueItem[]
   // True while a file drag is anywhere over the window. Drives the
   // page-wide drop overlay AND the modal dropzone's highlight: a drop
   // lands in the same place wherever it is released, so one flag is
@@ -363,6 +376,7 @@ function homeApp(): HomeAppData {
     uploadFileName: '',
     uploadIndex: 0,
     uploadTotal: 0,
+    uploadQueue: [],
     pageDragActive: false,
     pageDragDepth: 0,
     selectedIds: [],
@@ -478,6 +492,7 @@ function homeApp(): HomeAppData {
         this.uploadFileName = ''
         this.uploadIndex = 0
         this.uploadTotal = 0
+        this.uploadQueue = []
       }
     },
     closePreview(this: HomeAppData) {
@@ -599,9 +614,23 @@ function homeApp(): HomeAppData {
     async uploadFiles(input: HTMLInputElement) {
       const files = input.files ? Array.from(input.files) : []
       const form = input.form
-      // Guard against re-entry: a drop/select while a batch is still
-      // in flight would clobber the progress + index state.
-      if (!files.length || !form || this.uploadState) {
+      if (!files.length || !form) {
+        input.value = ''
+        return
+      }
+      const added: UploadQueueItem[] = files.map((file) => ({
+        name: file.name,
+        status: 'queued',
+        file,
+      }))
+      // A drop or selection made while a batch is still running joins
+      // it: the files go on the end of the queue and the loop below,
+      // which re-reads the queue's length every pass, uploads them in
+      // turn. They used to be discarded, so dragging files in one after
+      // another uploaded only the first.
+      if (this.uploadState) {
+        this.uploadQueue.push(...added)
+        this.uploadTotal = this.uploadQueue.length
         input.value = ''
         return
       }
@@ -611,27 +640,38 @@ function homeApp(): HomeAppData {
           'input[name=csrfmiddlewaretoken]',
         )?.value || csrfToken()
 
-      this.uploadTotal = files.length
+      this.uploadQueue = added
+      this.uploadTotal = added.length
+      // The input is free again from here on, so the same files can be
+      // picked a second time and more can be added mid-batch.
+      input.value = ''
       let succeeded = 0
       let failure: UploadFailure | null = null
-      for (let i = 0; i < files.length; i++) {
+      for (let i = 0; i < this.uploadQueue.length; i++) {
+        const item = this.uploadQueue[i]
         this.uploadIndex = i + 1
-        this.uploadFileName = files[i].name
-        const result = await this.uploadOne(url, csrf, files[i])
+        this.uploadFileName = item.name
+        item.status = 'uploading'
+        const result = await this.uploadOne(url, csrf, item.file)
         if (result.status === 'error') {
           // Transport failure — something's wrong with the request
           // itself, so stop the batch rather than hammering on.
+          item.status = 'failed'
           failure = result.failure
           break
         }
         // 'rejected' files already surfaced their own server toast;
         // skip them and keep uploading the rest of the selection.
-        if (result.status === 'ok') succeeded += 1
+        if (result.status === 'ok') {
+          item.status = 'done'
+          succeeded += 1
+        } else {
+          item.status = 'skipped'
+        }
       }
 
-      // Clear the input so re-selecting the same file(s) fires change
-      // again, then drop the progress UI.
-      input.value = ''
+      // Drop the progress UI.
+      this.uploadQueue = []
       this.uploadState = null
       this.uploadProgress = 0
       this.uploadFileName = ''
@@ -673,9 +713,11 @@ function homeApp(): HomeAppData {
     // hidden <input> (so input.form / re-select still behave) and runs
     // it through the same sequential uploadFiles() batch path the
     // input's change event uses.
+    // A drop that arrives mid-batch is added to the running batch
+    // there.
     dropFiles(event: DragEvent) {
       const dropped = event.dataTransfer?.files
-      if (!dropped || !dropped.length || this.uploadState) return
+      if (!dropped || !dropped.length) return
       const input = document.getElementById(
         'add-file',
       ) as HTMLInputElement | null
@@ -778,9 +820,8 @@ function homeApp(): HomeAppData {
       // so open it there: a dropped file reports "File 2 of 5 · 40%"
       // exactly as a picked one does, and uploadFiles() closes the
       // modal again once the last file lands. A drop arriving while a
-      // batch is already running is ignored by dropFiles(), and
-      // opening the modal is what explains why — it shows the upload
-      // still in flight.
+      // batch is already running joins that batch, and opening the
+      // modal shows it: the new files appear at the end of its list.
       //
       // Through openAdd() only when the modal is not already up, so a
       // drop gets the same reset every other way in does (a stale URL
