@@ -125,6 +125,10 @@
         <label for="auth_backend">Method</label>
       </div>
 
+      <div x-show="authBackend === ''" class="mb-3">
+        {% include "_settings_toggle.html" with name="auth_warning" label="Warn on every page while authentication is off" hint="Shows a banner saying anyone on the network can change this screen. Switch it off if that is intended, for example on a closed network or behind a proxy that restricts access." checked=auth_warning %}
+      </div>
+
       {% if has_saved_basic_auth %}
       <div class="app-floating mb-3" x-show="authBackend === 'auth_basic' || '{{ auth_backend }}' === 'auth_basic'">
         <input type="password" class="app-input" id="current_password" name="current_password" placeholder=" " autocomplete="current-password">

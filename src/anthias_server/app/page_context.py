@@ -332,7 +332,11 @@ def navbar() -> dict[str, Any]:
         'power_warning': _power_warning(),
         'storage_warning': _storage_warning(),
         'managed_by': _managed_by(),
-        'auth_off': not settings['auth_backend'],
+        # Drives the warning banner, so it is also false when the
+        # operator switched the banner off (settings['auth_warning']).
+        'auth_off': (
+            not settings['auth_backend'] and bool(settings['auth_warning'])
+        ),
         'pending_joins': _pending_joins(),
     }
 
@@ -626,6 +630,7 @@ def device_settings() -> dict[str, Any]:
         'date_format': settings['date_format'],
         'timezone': settings['timezone'],
         'auth_backend': settings['auth_backend'],
+        'auth_warning': bool(settings['auth_warning']),
         'username': operator_username(),
         'show_splash': settings['show_splash'],
         'default_assets': settings['default_assets'],

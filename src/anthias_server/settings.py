@@ -51,6 +51,12 @@ DEFAULTS = {
         'use_24_hour_clock': False,
         'use_ssl': False,
         'auth_backend': '',
+        # Whether every page shows the "anyone on your network can
+        # change this screen" banner while auth_backend is empty. On by
+        # default; an operator who runs without authentication on
+        # purpose (a closed network, access control on a proxy in
+        # front) can switch the reminder off in Settings.
+        'auth_warning': True,
         'django_secret_key': '',
         # State for the "Star on GitHub / Review on G2" nudge (server-
         # side so it survives a browser/cache clear and stays consistent

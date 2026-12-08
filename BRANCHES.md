@@ -153,6 +153,15 @@ do the next time upstream touches the area.
 - **On merge:** `_http_server` gains a first route; upstream's tests
   that unpack `http['routes']` need the extra element.
 
+### Authentication-off warning
+
+- **Upstream (PR 3499):** every page shows a banner while
+  authentication is off. It cannot be dismissed.
+- **Fork (2026-12-08):** the banner can be switched off under Settings,
+  Authentication ("Warn on every page while authentication is off",
+  setting `auth_warning`, on by default). The switch is not part of any
+  REST API response or request.
+
 ### RTSP camera streams
 
 - **Upstream:** an `rtsp://` URL added by URL becomes a `streaming`

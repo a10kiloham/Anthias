@@ -1369,6 +1369,24 @@ def test_every_page_warns_while_authentication_is_off(
 
 
 @pytest.mark.django_db
+def test_the_warning_can_be_switched_off_in_settings(
+    _isolated_settings_conf: None,
+) -> None:
+    """An operator who runs without authentication on purpose can
+    silence the banner; it is a reminder, not a control."""
+    from anthias_server.settings import settings
+
+    settings['auth_backend'] = ''
+    settings['auth_warning'] = False
+    settings.save()
+    for path in ('/', '/settings/', '/system-info/'):
+        html = Client().get(path).content.decode()
+        assert 'id="auth-warning"' not in html, path
+    # The switch itself stays reachable on the Settings page.
+    assert 'name="auth_warning"' in Client().get('/settings/').content.decode()
+
+
+@pytest.mark.django_db
 def test_no_warning_once_authentication_is_on(
     signed_in: Client, auth_on: None
 ) -> None:

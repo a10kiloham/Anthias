@@ -2387,6 +2387,10 @@ def settings_save(request: HttpRequest) -> HttpResponse:
             remove_default_assets()
         settings['default_assets'] = new_default_assets
 
+        # Only when the form carried it: a settings POST from a script
+        # or an older page must not switch the warning off by omission.
+        if 'auth_warning' in request.POST:
+            settings['auth_warning'] = _checkbox(request, 'auth_warning')
         settings['show_splash'] = _checkbox(request, 'show_splash')
         settings['shuffle_playlist'] = _checkbox(request, 'shuffle_playlist')
         settings['skip_deactivated_asset'] = _checkbox(

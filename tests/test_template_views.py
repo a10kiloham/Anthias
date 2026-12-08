@@ -1252,6 +1252,42 @@ def test_settings_save_round_trip(
 
 
 @pytest.mark.django_db
+def test_settings_save_auth_warning_toggle(
+    client: Client, _isolated_settings_conf: Any
+) -> None:
+    """The banner switch is saved from the form, and a POST that does
+    not carry it leaves the saved value alone."""
+    from anthias_server.settings import settings
+
+    base = {
+        'player_name': 'Test Player',
+        'default_duration': '15',
+        'default_streaming_duration': '300',
+        'audio_output': 'hdmi',
+        'date_format': 'mm/dd/yyyy',
+        'auth_backend': '',
+    }
+    assert settings['auth_warning'] is True
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer',
+        return_value=None,
+    ):
+        # Unchecked: only the hidden "false" input is posted.
+        client.post(
+            reverse('anthias_app:settings_save'),
+            data={**base, 'auth_warning': 'false'},
+        )
+        assert settings['auth_warning'] is False
+        client.post(reverse('anthias_app:settings_save'), data=base)
+        assert settings['auth_warning'] is False
+        client.post(
+            reverse('anthias_app:settings_save'),
+            data={**base, 'auth_warning': ['false', 'true']},
+        )
+        assert settings['auth_warning'] is True
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize(
     'posted, persisted',
     [
