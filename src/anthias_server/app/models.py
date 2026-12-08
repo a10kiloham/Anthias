@@ -1,7 +1,7 @@
 import json
 import re
 import uuid
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from django.db import models
@@ -19,20 +19,38 @@ ALL_DAYS = [1, 2, 3, 4, 5, 6, 7]
 REFRESH_INTERVAL_S_MAX = 86400
 
 
-# Sentinel ``end_date`` stamped on newly created assets. Expiration is
-# gone product-wide — ``is_active()`` never consults dates — so the
-# stored dates exist only for REST wire-shape compatibility. A concrete
-# far-future date rather than NULL because older, date-enforcing code
-# (or a rollback to it) treats an unset bound as "never plays"; the
-# sentinel keeps content alive under every semantics.
-NO_EXPIRY_END_DATE = datetime(2100, 1, 1, tzinfo=UTC)
+# How far ahead ``end_date`` is stamped on a newly created asset.
+# Playback has no date-based expiration: ``is_active()`` never consults
+# the dates, and they are kept for REST wire-shape compatibility. The
+# one thing that does honour ``end_date`` is the touch home role (see
+# ``touch_home_expired``), so the default has to be far enough out that
+# a home page set up today does not lapse unnoticed, yet a real date
+# rather than a "never" sentinel.
+DEFAULT_END_DATE_AHEAD = timedelta(days=3 * 365)
 
 
 def default_end_date(mimetype: str | None, now: datetime) -> datetime:
-    """Inert schedule end for a newly created asset: the no-expiry
-    sentinel, regardless of mimetype."""
-    del mimetype, now
-    return NO_EXPIRY_END_DATE
+    """Schedule end for a newly created asset: three years from
+    ``now``, regardless of mimetype."""
+    del mimetype
+    return now + DEFAULT_END_DATE_AHEAD
+
+
+def touch_home_expired(end_date: Any, now: datetime | None = None) -> bool:
+    """Whether an asset's ``end_date`` rules it out as the touch home
+    asset right now.
+
+    An asset past its end date keeps playing in rotation (the fork has
+    no date-based expiration), but a touch no longer jumps to it. A
+    missing or unreadable date never expires.
+    """
+    if not isinstance(end_date, datetime):
+        return False
+    if now is None:
+        now = timezone.now()
+    if timezone.is_naive(end_date):
+        end_date = timezone.make_aware(end_date, UTC)
+    return bool(end_date <= now)
 
 
 # Upper bound for ``Asset.duration`` (seconds). The hard constraint is
@@ -749,6 +767,29 @@ def append_playlist_to_default(playlist: Playlist) -> PlaylistItem | None:
         playlist=default,
         child_playlist=playlist,
         position=last.position + 1 if last else 0,
+    )
+
+
+def prepend_playlist_to_default(playlist: Playlist) -> PlaylistItem | None:
+    """Give ``playlist`` the first slot of the Default playlist.
+
+    Same contract as :func:`append_playlist_to_default`, used where the
+    operator has just created the playlist in the web UI: the new card
+    (and its Schedule row) has to show up where they are looking, not
+    below every asset already in the list. A brand-new playlist is
+    empty, so leading the rotation costs nothing until the operator
+    fills it, and they can drag it elsewhere first.
+    """
+    if playlist.is_default:
+        return None
+    if getattr(playlist, 'parent_item', None) is not None:
+        return None
+    default = get_default_playlist()
+    first = default.items.order_by('position', 'id').first()
+    return PlaylistItem.objects.create(
+        playlist=default,
+        child_playlist=playlist,
+        position=first.position - 1 if first else 0,
     )
 
 

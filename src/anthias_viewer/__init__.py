@@ -104,6 +104,7 @@ from anthias_common.utils import (
     connect_to_redis,
     detect_screen_resolution,
     string_to_bool,
+    uri_without_credentials,
 )
 from anthias_server.app.models import (
     Asset,
@@ -114,6 +115,7 @@ from anthias_server.app.models import (
     is_interactive,
     normalize_allowed_sites,
     normalize_asset_headers,
+    touch_home_expired,
 )
 from anthias_server.app.playlist_eval import evaluate_playlist
 from anthias_server.django_project.settings import (
@@ -2163,6 +2165,7 @@ def _touch_home_target(*, refresh: bool = False) -> str | None:
             'web' in (asset.get('mimetype') or '')
             and not asset.get('is_processing')
             and is_interactive(asset.get('metadata'))
+            and not touch_home_expired(asset.get('end_date'))
             and _asset_is_displayable(asset)
         )
         return str(home) if eligible else None
@@ -3520,7 +3523,7 @@ def asset_loop(scheduler: Any) -> None:
         # slot takes exactly duration x loops regardless of per-tick
         # overhead and co-located players stay in step.
         logger.info('Showing asset %s (%s)', name, mime)
-        logger.debug('Asset URI %s', uri)
+        logger.debug('Asset URI %s', uri_without_credentials(uri))
         watchdog()
 
         # Effective SSL policy for this asset: the C++ webview should
@@ -3642,7 +3645,7 @@ def asset_loop(scheduler: Any) -> None:
                 'Asset %s at %s is not available, skipping. Will stay quiet '
                 'about this one until a different asset is unavailable.',
                 asset['name'],
-                asset['uri'],
+                uri_without_credentials(asset['uri']),
             )
             _unavailable_asset_logged = asset_key
         if not _asset_is_local_file(asset):

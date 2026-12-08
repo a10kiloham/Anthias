@@ -6,7 +6,7 @@ from typing import Any
 
 from django.utils import timezone
 
-from anthias_server.app.models import Asset
+from anthias_server.app.models import Asset, touch_home_expired
 from anthias_server.app.playlist_eval import (
     WINDOWED_DEADLINE_CAP_SECONDS,
     Occurrence,
@@ -134,8 +134,10 @@ class Scheduler:
             requested, self.extra_asset = self.extra_asset, None
             self.update_playlist()
             for candidate in self.assets:
-                if candidate.get('asset_id') == requested and not (
-                    candidate.get('is_processing')
+                if (
+                    candidate.get('asset_id') == requested
+                    and not candidate.get('is_processing')
+                    and not touch_home_expired(candidate.get('end_date'))
                 ):
                     self.current_asset_id = requested
                     return candidate

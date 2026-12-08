@@ -408,7 +408,7 @@ def assets_create(request: HttpRequest) -> HttpResponse:
     """
 
     from anthias_common.remote_video import is_streaming_uri
-    from anthias_common.utils import validate_url
+    from anthias_common.utils import uri_without_credentials, validate_url
     from anthias_common.youtube import (
         dispatch_download,
         is_youtube_url,
@@ -512,7 +512,10 @@ def assets_create(request: HttpRequest) -> HttpResponse:
         duration = settings['default_duration']
 
     Asset.objects.create(
-        name=uri,
+        # The name is what every list, banner and API response shows,
+        # so a camera URL's login stays out of it; ``uri`` keeps it for
+        # the player.
+        name=uri_without_credentials(uri),
         uri=uri,
         mimetype=mimetype,
         duration=duration,
@@ -2846,7 +2849,7 @@ def playlists_table_partial(request: HttpRequest) -> HttpResponse:
 def playlists_create(request: HttpRequest) -> HttpResponse:
     from anthias_server.app.models import (
         Playlist,
-        append_playlist_to_default,
+        prepend_playlist_to_default,
     )
 
     name = (request.POST.get('name') or '').strip()
@@ -2855,10 +2858,22 @@ def playlists_create(request: HttpRequest) -> HttpResponse:
             request, toast=('error', 'A playlist needs a name')
         )
     playlist = Playlist.objects.create(name=name)
-    # New playlists land as the last row of the Schedule list.
-    append_playlist_to_default(playlist)
+    # New playlists land as the first row of the Schedule list, and so
+    # as the first card under Default on the Playlists page: appended,
+    # the card rendered below every existing item and looked as though
+    # the create had done nothing until the operator scrolled for it.
+    prepend_playlist_to_default(playlist)
     ViewerPublisher.get_instance().send_to_viewer('reload')
-    return _playlists_response(request, toast=('success', 'Playlist created'))
+    response = _playlists_response(
+        request, toast=('success', 'Playlist created')
+    )
+    if request.headers.get('HX-Request'):
+        # playlists.ts scrolls the new card into view and clears the
+        # name box on this event.
+        _merge_hx_trigger(
+            response, 'playlist-created', {'id': playlist.playlist_id}
+        )
+    return response
 
 
 @authorized

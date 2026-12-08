@@ -192,12 +192,51 @@ function setupPlaylistDrag(): void {
     })
 }
 
+// The playlist the create form just made, until the swap that brings
+// its card in has settled. The server names it in the response's
+// HX-Trigger header (`playlist-created`), which htmx dispatches before
+// it swaps, so the card does not exist yet when the event arrives.
+let justCreated: string | null = null
+
+function revealCreatedPlaylist(): void {
+  if (!justCreated) return
+  const id = justCreated
+  justCreated = null
+  const card = Array.from(
+    document.querySelectorAll<HTMLElement>('#playlist-tree .playlist-card'),
+  ).find((el) => el.dataset.playlistId === id)
+  if (!card) return
+  const reduceMotion = window.matchMedia(
+    '(prefers-reduced-motion: reduce)',
+  ).matches
+  card.scrollIntoView({
+    behavior: reduceMotion ? 'auto' : 'smooth',
+    block: 'center',
+  })
+  card.classList.add('playlist-card--new')
+  window.setTimeout(() => card.classList.remove('playlist-card--new'), 2500)
+}
+
 function bootOnce(): void {
   setupPlaylistDrag()
+  document.body.addEventListener('playlist-created', (ev) => {
+    const detail = (ev as CustomEvent<{ id?: string }>).detail
+    justCreated = detail && detail.id ? detail.id : null
+    const form = document.getElementById('playlist-create-form')
+    if (form instanceof HTMLFormElement) form.reset()
+  })
   // Every write endpoint swaps #playlist-tree wholesale, discarding
   // the bound tbodies — re-bind on each settle.
   document.body.addEventListener('htmx:afterSwap', () => {
     setupPlaylistDrag()
+  })
+  // Scroll only once the swapped tree has its final layout: Alpine
+  // re-opens the cards the operator had expanded a tick after the
+  // swap, which moves the new card and cancelled a scroll started any
+  // earlier.
+  document.body.addEventListener('htmx:afterSettle', () => {
+    if (!justCreated) return
+    requestAnimationFrame(() => requestAnimationFrame(revealCreatedPlaylist))
   })
 }
 

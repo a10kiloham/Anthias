@@ -407,11 +407,21 @@ def test_assets_create_via_post(client: Client) -> None:
 
 
 @pytest.mark.django_db
-def test_assets_create_stamps_no_expiry_sentinel(client: Client) -> None:
-    """Every new asset gets the inert no-expiry sentinel end_date —
-    expiration is gone product-wide, not just for videos."""
-    from anthias_server.app.models import NO_EXPIRY_END_DATE
+def test_assets_create_stamps_end_date_three_years_ahead(
+    client: Client,
+) -> None:
+    """Every new asset gets an end_date three years out, whatever its
+    type. Playback never consults it (nothing expires from rotation);
+    only the touch home role honours it, so the default has to sit
+    well in the future."""
+    from datetime import timedelta
 
+    from django.utils import timezone
+
+    from anthias_server.app.models import DEFAULT_END_DATE_AHEAD
+
+    assert DEFAULT_END_DATE_AHEAD == timedelta(days=3 * 365)
+    before = timezone.now()
     with mock.patch(
         'anthias_server.settings.ViewerPublisher.send_to_viewer',
         return_value=None,
@@ -424,11 +434,43 @@ def test_assets_create_stamps_no_expiry_sentinel(client: Client) -> None:
             reverse('anthias_app:assets_create'),
             data={'uri': 'https://anthias.example.com/pic.png'},
         )
+    after = timezone.now()
     video = Asset.objects.get(uri='https://anthias.example.com/clip.mp4')
     image = Asset.objects.get(uri='https://anthias.example.com/pic.png')
     assert video.mimetype == 'video'
-    assert video.end_date == NO_EXPIRY_END_DATE
-    assert image.end_date == NO_EXPIRY_END_DATE
+    for asset in (video, image):
+        assert asset.end_date is not None
+        assert (
+            before + DEFAULT_END_DATE_AHEAD
+            <= asset.end_date
+            <= after + DEFAULT_END_DATE_AHEAD
+        )
+
+
+@pytest.mark.django_db
+def test_expired_end_date_only_costs_the_touch_home_role() -> None:
+    """An asset past its end_date still plays in rotation; it just
+    stops being a valid touch home target."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from anthias_server.app.models import touch_home_expired
+
+    now = timezone.now()
+    asset = Asset.objects.create(
+        name='past',
+        uri='https://example.com/past',
+        mimetype='webpage',
+        duration=10,
+        is_enabled=True,
+        start_date=now - timedelta(days=10),
+        end_date=now - timedelta(days=1),
+    )
+    assert asset.is_active(now) is True
+    assert touch_home_expired(asset.end_date, now) is True
+    assert touch_home_expired(now + timedelta(days=1), now) is False
+    assert touch_home_expired(None, now) is False
 
 
 @pytest.mark.django_db
@@ -505,6 +547,35 @@ def test_assets_create_routes_rtsp_to_streaming(client: Client) -> None:
     # Streams have no intrinsic length — they take the dedicated
     # streaming-duration window, not the standard default.
     assert row.duration == int(settings['default_streaming_duration'])
+
+
+@pytest.mark.django_db
+def test_assets_create_keeps_camera_login_out_of_the_name(
+    client: Client,
+) -> None:
+    """A camera's RTSP URL carries its login. The player needs it in
+    ``uri``; the default display name (shown in every list, the
+    now-playing banner and the API) must not repeat it, and the stream
+    must land in the Default playlist like any other asset so it can be
+    scheduled."""
+    from anthias_server.app.models import PlaylistItem, get_default_playlist
+
+    rtsp_url = 'rtsp://viewer:s3cret@10.0.0.5:8554/h264Preview_01_sub'
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer',
+        return_value=None,
+    ):
+        response = client.post(
+            reverse('anthias_app:assets_create'),
+            data={'uri': rtsp_url},
+        )
+    assert response.status_code in (200, 302)
+    row = Asset.objects.get(uri=rtsp_url)
+    assert row.mimetype == 'streaming'
+    assert row.name == 'rtsp://10.0.0.5:8554/h264Preview_01_sub'
+    assert PlaylistItem.objects.filter(
+        playlist=get_default_playlist(), asset=row
+    ).exists()
 
 
 @pytest.mark.django_db

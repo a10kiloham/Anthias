@@ -171,6 +171,31 @@ def validate_url(string: str) -> bool:
     return bool(checker.scheme in ('http', 'https', 'rtsp') and checker.netloc)
 
 
+def uri_without_credentials(uri: str) -> str:
+    """``uri`` with any ``user:password@`` part removed.
+
+    A camera's RTSP URL usually carries its login
+    (``rtsp://user:pass@host:554/stream``). The player needs the full
+    URL, but the asset's display name and the viewer's log lines must
+    not repeat the password. Anything that doesn't parse as a URL with
+    credentials comes back unchanged.
+
+    >>> uri_without_credentials('rtsp://admin:secret@10.0.0.5:554/main')
+    'rtsp://10.0.0.5:554/main'
+    >>> uri_without_credentials('rtsp://[fe80::1]:554/main')
+    'rtsp://[fe80::1]:554/main'
+    >>> uri_without_credentials('/data/anthias_assets/abc.mp4')
+    '/data/anthias_assets/abc.mp4'
+    """
+    try:
+        parts = urlparse(uri)
+    except ValueError:
+        return uri
+    if '@' not in parts.netloc:
+        return uri
+    return parts._replace(netloc=parts.netloc.rpartition('@')[2]).geturl()
+
+
 def get_balena_supervisor_api_response(
     method: str,
     action: str,

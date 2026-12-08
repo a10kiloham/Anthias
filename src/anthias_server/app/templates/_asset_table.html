@@ -32,6 +32,8 @@
       <img src="{% url 'anthias_app:assets_preview' asset_id=now_playing.asset_id %}" alt="">
       {% elif now_playing.mimetype == 'video' %}
       <video src="{% url 'anthias_app:assets_preview' asset_id=now_playing.asset_id %}" muted preload="metadata" disablepictureinpicture playsinline tabindex="-1"></video>
+      {% elif now_playing.mimetype == 'streaming' %}
+      <i class="ti ti-broadcast"></i>
       {% else %}
       <i class="ti ti-world"></i>
       {% endif %}

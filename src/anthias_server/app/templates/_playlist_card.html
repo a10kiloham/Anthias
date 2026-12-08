@@ -18,6 +18,7 @@
      remembers which ones the operator expanded so the state survives
      the 10 s poll's outerHTML swap of the whole tree. {% endcomment %}
   x-data="playlistCard('{{ node.playlist.playlist_id }}')"
+  data-playlist-id="{{ node.playlist.playlist_id }}"
 >
   <header class="surface__header playlist-card__header">
     <button type="button" class="playlist-card__title" @click="open = !open"
@@ -170,6 +171,7 @@
           <span class="asset-cell-name__icon">
             {% if asset.mimetype == 'image' %}<i class="ti ti-photo"></i>
             {% elif asset.mimetype == 'video' %}<i class="ti ti-video"></i>
+            {% elif asset.mimetype == 'streaming' %}<i class="ti ti-broadcast"></i>
             {% else %}<i class="ti ti-world"></i>{% endif %}
           </span>
           <span class="asset-picker__name">{{ asset.name }}</span>

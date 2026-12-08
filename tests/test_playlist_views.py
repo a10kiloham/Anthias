@@ -325,6 +325,50 @@ def test_playlist_order_endpoint_rejects_foreign_ids(
 
 
 @pytest.mark.django_db
+def test_created_playlist_lands_at_the_top(client: Client) -> None:
+    """Create puts the new playlist first in the Default playlist, so
+    its card is the first one under Default on the Playlists page (and
+    the first Schedule row) instead of rendering below every existing
+    item, and names it in HX-Trigger so the page can scroll to it."""
+    import json
+
+    _make_asset('first')
+    _make_asset('second')
+    _hx(client, reverse('anthias_app:playlists_create'), {'name': 'Older'})
+
+    response = _hx(
+        client, reverse('anthias_app:playlists_create'), {'name': 'Newest'}
+    )
+
+    assert response.status_code == 200
+    newest = Playlist.objects.get(name='Newest')
+    older = Playlist.objects.get(name='Older')
+    items = list(get_default_playlist().items.order_by('position', 'id'))
+    assert items[0].child_playlist_id == newest.playlist_id
+    assert items[1].child_playlist_id == older.playlist_id
+    assert len(items) == 4
+
+    triggers = json.loads(response.headers['HX-Trigger'])
+    assert triggers['playlist-created'] == {'id': newest.playlist_id}
+    assert triggers['toast']['kind'] == 'success'
+
+    body = response.content.decode()
+    assert f'data-playlist-id="{newest.playlist_id}"' in body
+    assert body.index('>Newest<') < body.index('>Older<')
+
+
+@pytest.mark.django_db
+def test_create_without_a_name_announces_no_new_playlist(
+    client: Client,
+) -> None:
+    import json
+
+    response = _hx(client, reverse('anthias_app:playlists_create'), {})
+
+    assert 'playlist-created' not in json.loads(response.headers['HX-Trigger'])
+
+
+@pytest.mark.django_db
 def test_created_playlist_is_a_schedule_row(client: Client) -> None:
     """A new playlist lands as a child item of the Default playlist —
     i.e. a row in the Schedule list — and renders on the home page."""

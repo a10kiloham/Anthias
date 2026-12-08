@@ -28,6 +28,7 @@
       <span class="asset-cell-name__icon">
         {% if asset.mimetype == 'image' %}<i class="ti ti-photo"></i>
         {% elif asset.mimetype == 'video' %}<i class="ti ti-video"></i>
+        {% elif asset.mimetype == 'streaming' %}<i class="ti ti-broadcast"></i>
         {% else %}<i class="ti ti-world"></i>
         {% endif %}
       </span>
