@@ -326,11 +326,44 @@ def navbar() -> dict[str, Any]:
     """Shared by every page; merged into context by helpers.template()."""
     return {
         'is_balena': is_balena_app(),
+        'controller_mode': bool(settings['controller_mode']),
         'up_to_date': is_up_to_date(),
         'player_name': settings['player_name'],
         'power_warning': _power_warning(),
         'storage_warning': _storage_warning(),
+        'managed_by': _managed_by(),
+        'auth_off': not settings['auth_backend'],
+        'pending_joins': _pending_joins(),
     }
+
+
+def _pending_joins() -> int:
+    """Join requests waiting for approval, for the Screens tab badge."""
+    if not settings['controller_mode']:
+        return 0
+    from django.utils import timezone
+
+    from anthias_server.controller.models import JoinRequest
+
+    try:
+        return JoinRequest.objects.filter(
+            expires_at__gte=timezone.now()
+        ).count()
+    except Exception:
+        logger.exception('Could not count join requests')
+        return 0
+
+
+def _managed_by() -> str | None:
+    """Name of the controller managing this screen, for the banner."""
+    from anthias_server.lib import management
+
+    try:
+        controller = management.current_controller()
+    except Exception:
+        logger.exception('Could not read the management state')
+        return None
+    return controller.name if controller else None
 
 
 def _resolved_resolution() -> dict[str, Any]:
@@ -602,6 +635,7 @@ def device_settings() -> dict[str, Any]:
         'debug_logging': settings['debug_logging'],
         'prefer_dark_mode': settings['prefer_dark_mode'],
         'verify_ssl': settings['verify_ssl'],
+        'controller_mode': settings['controller_mode'],
         # Clamp on the read side so a stale conf value (e.g. an
         # old 45 from a hand-edit) doesn't leave the dropdown with no
         # ``selected`` option — the template's {% if screen_rotation
@@ -798,7 +832,13 @@ def assets() -> dict[str, Any]:
     active_rows.sort(key=lambda row: row['sort'])
     inactive_rows.sort(key=lambda row: row['sort'])
 
-    from anthias_server.app.models import LOOPS_MAX, REFRESH_INTERVAL_S_MAX
+    from anthias_server.app.models import (
+        IDLE_TIMEOUT_S_DEFAULT,
+        IDLE_TIMEOUT_S_MAX,
+        IDLE_TIMEOUT_S_MIN,
+        LOOPS_MAX,
+        REFRESH_INTERVAL_S_MAX,
+    )
 
     now_playing, now_playing_playlist_ids = _now_playing()
 
@@ -821,6 +861,9 @@ def assets() -> dict[str, Any]:
         # Same single-source-of-truth posture for the Loops inputs in
         # the edit + bulk-edit modals.
         'loops_max': LOOPS_MAX,
+        'idle_timeout_s_min': IDLE_TIMEOUT_S_MIN,
+        'idle_timeout_s_max': IDLE_TIMEOUT_S_MAX,
+        'idle_timeout_s_default': IDLE_TIMEOUT_S_DEFAULT,
     }
 
 

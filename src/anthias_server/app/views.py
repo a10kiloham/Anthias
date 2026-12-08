@@ -24,7 +24,7 @@ from django.http import (
     StreamingHttpResponse,
 )
 from django.http.response import HttpResponseBase
-from django.shortcuts import redirect
+from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import (
@@ -45,14 +45,23 @@ from anthias_server.api.views.v2 import wifi_setup_state
 from anthias_server.app import page_context
 from anthias_server.app.models import (
     clamp_duration,
+    clamp_idle_timeout,
     clamp_loops,
     clamp_refresh_interval,
     default_end_date,
+    is_interactive,
+    parse_allowed_sites_lines,
     parse_header_lines,
+    set_touch_home,
 )
 from anthias_server.celery_tasks import reboot_anthias, shutdown_anthias
 from anthias_server.django_project.settings import is_valid_time_zone
-from anthias_server.lib import backup_helper, diagnostics
+from anthias_server.lib import (
+    api_tokens,
+    backup_helper,
+    diagnostics,
+    management,
+)
 from anthias_server.lib.auth import (
     AuthSettingsError,
     apply_auth_settings,
@@ -1103,6 +1112,31 @@ def assets_update(request: HttpRequest, asset_id: str) -> HttpResponse:
             metadata.pop('headers', None)
         asset.metadata = metadata
 
+    # Touch-interactive page (SIRI-2498). Webpage-only like the two
+    # above: the modal only renders these for webpages, so a missing
+    # field means "leave the bag alone". Unticking pops the key (clean
+    # metadata for ordinary assets); the idle timeout is clamped rather
+    # than 400'd, the strict reject lives in the v2 API.
+    if 'interactive' in request.POST:
+        metadata = dict(asset.metadata or {})
+        if _checkbox(request, 'interactive'):
+            metadata['interactive'] = True
+        else:
+            metadata.pop('interactive', None)
+        raw_idle = request.POST.get('idle_timeout_s')
+        if raw_idle is not None and raw_idle.strip():
+            metadata['idle_timeout_s'] = clamp_idle_timeout(raw_idle.strip())
+        # Extra allowed sites, one per line; malformed lines are dropped
+        # (the strict reject lives in the v2 API). Empty pops the key.
+        raw_sites = request.POST.get('allowed_sites')
+        if raw_sites is not None:
+            sites = parse_allowed_sites_lines(raw_sites)
+            if sites:
+                metadata['allowed_sites'] = sites
+            else:
+                metadata.pop('allowed_sites', None)
+        asset.metadata = metadata
+
     # Store-app reconfiguration. When editing an app asset (one carrying
     # ``metadata.app``), the modal re-renders the manifest config form
     # and rebuilds the launch URL client-side, posting the new URL and
@@ -1144,6 +1178,13 @@ def assets_update(request: HttpRequest, asset_id: str) -> HttpResponse:
         asset.uri = app_uri
 
     asset.save()
+    # Touch to start (SIRI-2498): through the helper, which clears any
+    # other home asset first (the DB allows only one). An asset that is no
+    # longer interactive stops being home.
+    if 'touch_home' in request.POST:
+        set_touch_home(asset, _checkbox(request, 'touch_home'))
+    elif asset.touch_home and not is_interactive(asset.metadata):
+        set_touch_home(asset, False)
     ViewerPublisher.get_instance().send_to_viewer('reload')
     return _asset_table_response(request, toast=('success', 'Changes saved'))
 
@@ -1920,9 +1961,22 @@ def _apply_display_power_schedule_settings(request: HttpRequest) -> None:
     )
 
 
-@authorized
-@require_http_methods(['GET'])
-def settings_view(request: HttpRequest) -> HttpResponse:
+def _api_tokens_context(
+    new_token: str | None = None,
+    token_error: str | None = None,
+) -> dict[str, Any]:
+    return {
+        'api_tokens': list(api_tokens.active_tokens()),
+        'api_tokens_enabled': api_tokens.tokens_enabled(),
+        'new_api_token': new_token,
+        'api_token_error': token_error,
+        'api_token_name_max': api_tokens.MAX_NAME_LEN,
+    }
+
+
+def _settings_page(
+    request: HttpRequest, extra: dict[str, Any] | None = None
+) -> HttpResponse:
     from anthias_server.lib.integrations.registry import list_provider_meta
 
     context = page_context.device_settings()
@@ -1930,7 +1984,344 @@ def settings_view(request: HttpRequest) -> HttpResponse:
     # Data-driven so a newly registered provider appears in Settings with
     # no template edit.
     context['import_providers'] = list_provider_meta()
+    context['web_tls'] = _web_tls_context()
+    context.update(_api_tokens_context())
+    context.update(_management_context())
+    if extra:
+        context.update(extra)
     return template(request, 'settings.html', context)
+
+
+def _web_tls_context() -> dict[str, Any]:
+    from anthias_server.lib import node_identity, web_certificate
+
+    state = web_certificate.load_state()
+    context: dict[str, Any] = {
+        'mode': state.mode,
+        'domain': state.domain,
+        'certificate': None,
+        'node_fingerprint': '',
+    }
+    try:
+        identity = node_identity.ensure_node_identity()
+        node_cert = node_identity.certificate()
+    except (OSError, ValueError):
+        logger.warning('Cannot read the node certificate', exc_info=True)
+        return context
+    context['node_fingerprint'] = ':'.join(
+        identity.fingerprint[i : i + 2].upper()
+        for i in range(0, len(identity.fingerprint), 2)
+    )
+    if state.mode == web_certificate.MODE_CUSTOM:
+        context['certificate'] = web_certificate.current_custom_info()
+    elif state.mode == web_certificate.MODE_DEFAULT:
+        context['certificate'] = web_certificate.describe(node_cert)
+    return context
+
+
+def _read_upload(request: HttpRequest, field: str) -> bytes | None:
+    from anthias_server.lib import web_certificate
+
+    upload = request.FILES.get(field)
+    if upload is None or not upload.name:
+        return None
+    if upload.size is not None and upload.size > (
+        web_certificate.MAX_PEM_BYTES
+    ):
+        raise web_certificate.CertificateError(
+            f'The {field.replace("_", " ")} file is too large.'
+        )
+    return bytes(upload.read())
+
+
+@authorized
+@require_http_methods(['POST'])
+def settings_certificate_upload(request: HttpRequest) -> HttpResponse:
+    from anthias_server.lib import caddy, web_certificate
+
+    try:
+        cert_pem = _read_upload(request, 'certificate')
+        key_pem = _read_upload(request, 'private_key')
+        chain_pem = _read_upload(request, 'chain')
+        if not cert_pem or not key_pem:
+            raise web_certificate.CertificateError(
+                'Choose both a certificate and its private key.'
+            )
+        validated = web_certificate.validate(cert_pem, key_pem, chain_pem)
+        caddy.apply_change(lambda: web_certificate.install_custom(validated))
+    except web_certificate.CertificateError as exc:
+        logger.warning('Web certificate upload rejected: %s', exc)
+        messages.error(request, str(exc))
+    except caddy.CaddyConfigError as exc:
+        logger.warning('Caddy rejected the uploaded certificate: %s', exc)
+        messages.error(
+            request,
+            'The web server rejected this certificate; nothing was changed.',
+        )
+    except caddy.CaddyError as exc:
+        logger.warning('Cannot apply the uploaded certificate: %s', exc)
+        messages.error(
+            request,
+            'The web server is not reachable right now; nothing was changed.',
+        )
+    else:
+        info = validated.info
+        messages.success(
+            request,
+            f'Certificate for {", ".join(info.sans) or info.subject} '
+            f'installed. It expires on {info.not_after:%Y-%m-%d}. '
+            'Reload the page to see it.',
+        )
+    return redirect(reverse('anthias_app:settings'))
+
+
+@authorized
+@require_http_methods(['POST'])
+def settings_certificate_revert(request: HttpRequest) -> HttpResponse:
+    from anthias_server.lib import caddy, web_certificate
+
+    try:
+        caddy.apply_change(web_certificate.revert_to_default)
+    except caddy.CaddyError as exc:
+        logger.warning('Cannot revert the web certificate: %s', exc)
+        messages.error(
+            request,
+            'Could not switch back to the default certificate; '
+            'nothing was changed.',
+        )
+    else:
+        messages.success(
+            request, "Switched back to the screen's own certificate."
+        )
+    return redirect(reverse('anthias_app:settings'))
+
+
+@authorized
+@require_http_methods(['GET'])
+def settings_view(request: HttpRequest) -> HttpResponse:
+    return _settings_page(request)
+
+
+def _api_tokens_response(
+    request: HttpRequest,
+    *,
+    new_token: str | None = None,
+    token_error: str | None = None,
+) -> HttpResponse:
+    """Render the API-tokens section after a create or revoke.
+
+    htmx swaps just the section; a plain form post gets the whole
+    settings page. Either way the response is rendered rather than
+    redirected, because a freshly created token's plaintext exists
+    only in this response and must never be parked in the session.
+    """
+    extra = _api_tokens_context(new_token, token_error)
+    if request.headers.get('HX-Request'):
+        response = template(request, '_api_tokens.html', extra)
+    else:
+        response = _settings_page(request, extra)
+    if new_token:
+        response['Cache-Control'] = 'no-store'
+    return response
+
+
+@authorized
+@require_http_methods(['POST'])
+def settings_api_tokens_create(request: HttpRequest) -> HttpResponse:
+    try:
+        token, plaintext = api_tokens.create_token(
+            request.user,
+            request.POST.get('name', ''),
+        )
+    except api_tokens.ApiTokenError as exc:
+        logger.warning('API token not created: %s', exc)
+        return _api_tokens_response(request, token_error=str(exc))
+    logger.info('API token %r (%s…) created', token.name, token.prefix)
+    return _api_tokens_response(request, new_token=plaintext)
+
+
+@authorized
+@require_http_methods(['POST'])
+def settings_api_tokens_revoke(
+    request: HttpRequest, token_id: int
+) -> HttpResponse:
+    # A controller's token is revoked by leaving management, so the
+    # :8443 site closes along with it rather than staying open for a
+    # controller that can no longer authenticate.
+    if management.unpair_token(token_id):
+        logger.info('API token %d revoked; left management', token_id)
+        return _api_tokens_response(request)
+    if not api_tokens.revoke_token(token_id):
+        return _api_tokens_response(
+            request, token_error='That token was already revoked.'
+        )
+    logger.info('API token %d revoked', token_id)
+    return _api_tokens_response(request)
+
+
+def _management_context(
+    error: str | None = None,
+    form: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    controller_mode = bool(settings['controller_mode'])
+    screens = pending = 0
+    if controller_mode:
+        from django.utils import timezone
+
+        from anthias_server.controller.models import JoinRequest, Node
+
+        screens = Node.objects.count()
+        pending = JoinRequest.objects.filter(
+            expires_at__gte=timezone.now()
+        ).count()
+    return {
+        'management_controller_mode': controller_mode,
+        'management_screen_count': screens,
+        'management_request_count': pending,
+        'management_auth_enabled': management.auth_enabled(),
+        'management_controller': management.current_controller(),
+        'management_pending': management.pending_controller(),
+        'management_check_code': _safe_check_code(),
+        'management_error': error,
+        'management_form': form or {},
+        'management_port': management.M2M_PORT,
+    }
+
+
+def _safe_check_code() -> str:
+    try:
+        return management.check_code()
+    except management.ManagementError:
+        return ''
+
+
+@authorized
+@require_http_methods(['GET'])
+def settings_management_section(request: HttpRequest) -> HttpResponse:
+    """The management section alone; polled while a join is pending."""
+    response = template(request, '_management.html', _management_context())
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
+def _management_response(
+    request: HttpRequest,
+    error: str | None = None,
+    form: dict[str, str] | None = None,
+) -> HttpResponse:
+    extra = _management_context(error, form)
+    if request.headers.get('HX-Request'):
+        response = template(request, '_management.html', extra)
+    else:
+        response = _settings_page(request, extra)
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
+@authorized
+@require_http_methods(['POST'])
+def settings_management_join(request: HttpRequest) -> HttpResponse:
+    snippet = request.POST.get('join_info', '')
+    screen_host = request.POST.get('screen_host', '')
+    try:
+        controller = management.join(snippet, screen_host)
+    except management.ManagementError as exc:
+        logger.warning('Join refused: %s', exc)
+        return _management_response(
+            request,
+            error=str(exc),
+            form={'join_info': snippet, 'screen_host': screen_host},
+        )
+    logger.info('Asked to join controller %r', controller.name)
+    return _management_response(request)
+
+
+@authorized
+@require_http_methods(['POST'])
+def settings_management_controller(request: HttpRequest) -> HttpResponse:
+    """Turn controller mode on (then go to Screens) or off."""
+    settings.load()
+    if request.POST.get('enable') != '1':
+        if settings['controller_mode']:
+            settings['controller_mode'] = False
+            settings.save()
+            management.sync_state()
+            logger.info('Controller mode turned off')
+        return _management_response(request)
+    error = None
+    if not settings['auth_backend']:
+        error = 'Turn on authentication first: a controller holds access to every screen it manages.'
+    elif management.is_managed() or management.pending_controller():
+        error = 'This screen is managed by (or waiting to join) a controller, so it cannot be one. Leave management first.'
+    if error:
+        return _management_response(request, error=error)
+    settings['controller_mode'] = True
+    settings.save()
+    management.sync_state()
+    logger.info('Controller mode turned on')
+    messages.success(
+        request, 'This screen is now a controller. Add screens from here.'
+    )
+    target = reverse('controller:screens')
+    if request.headers.get('HX-Request'):
+        response = HttpResponse(status=204)
+        response['HX-Redirect'] = target
+        return response
+    return redirect(target)
+
+
+@authorized
+@require_http_methods(['POST'])
+def settings_management_leave(request: HttpRequest) -> HttpResponse:
+    management.leave_management()
+    return _management_response(request)
+
+
+def _login_context(next_url: str) -> dict[str, Any]:
+    """Sign-in page context; on a managed screen, who manages it."""
+    context: dict[str, Any] = {'next': next_url}
+    try:
+        if management.ui_locked():
+            controller = management.current_controller()
+            if controller is not None:
+                context['managed_by'] = controller.name
+                context['controller_web_url'] = management.controller_web_url(
+                    controller
+                )
+    except Exception:
+        logger.exception('Could not read the management state')
+    return context
+
+
+@authorized
+@require_http_methods(['GET'])
+def managed(request: HttpRequest) -> HttpResponse:
+    """What the web interface of a managed screen shows instead."""
+    controller = management.current_controller()
+    if controller is None or not management.ui_locked():
+        return redirect(reverse('anthias_app:home'))
+    return render(
+        request,
+        'managed.html',
+        {
+            'controller': controller,
+            'controller_web_url': management.controller_web_url(controller),
+            'player_name': settings['player_name'],
+        },
+    )
+
+
+@authorized
+@require_http_methods(['POST'])
+def managed_leave(request: HttpRequest) -> HttpResponse:
+    """Take a managed screen back, e.g. when its controller is gone."""
+    if management.leave_management():
+        logger.info('Left management from the managed page')
+        messages.success(
+            request,
+            'This screen left management. Its web interface is back.',
+        )
+    return redirect(reverse('anthias_app:home'))
 
 
 @authorized
@@ -2003,6 +2394,18 @@ def settings_save(request: HttpRequest) -> HttpResponse:
         settings['debug_logging'] = _checkbox(request, 'debug_logging')
         settings['verify_ssl'] = _checkbox(request, 'verify_ssl')
 
+        # Controller mode is switched in the Multi-screen section, not
+        # here; but it holds access to every managed screen, so turning
+        # authentication off turns it off too.
+        controller_mode_changed = False
+        if settings['controller_mode'] and not auth_backend:
+            settings['controller_mode'] = False
+            controller_mode_changed = True
+            messages.warning(
+                request,
+                'Controller mode was turned off: it needs authentication.',
+            )
+
         # Restrict to the four cardinal angles via the shared
         # clamp_screen_rotation() helper. The Qt linuxfb plugin only
         # honors 0/90/180/270 (anything else is silently treated as
@@ -2043,6 +2446,13 @@ def settings_save(request: HttpRequest) -> HttpResponse:
                 from anthias_server.app.consumers import disconnect_all
 
                 disconnect_all()
+            if auth_change.backend_changed or controller_mode_changed:
+                # Management needs auth: turning auth off withdraws the
+                # m2m site and the pairing code, turning it back on
+                # restores them if "Allow management" is still set.
+                # Controller mode puts the same site up so screens can
+                # reach this device's join endpoint.
+                management.sync_state()
         ViewerPublisher.get_instance().send_to_viewer('reload')
 
         messages.success(request, 'Settings were successfully saved.')
@@ -2060,6 +2470,46 @@ def settings_save(request: HttpRequest) -> HttpResponse:
         messages.error(request, str(exc) or 'Failed to save settings.')
 
     return redirect(reverse('anthias_app:settings'))
+
+
+def _device_keys_refusal(request: HttpRequest) -> str:
+    """Why the device keys can't be exported now, or ''.
+
+    The keys can stand in for this device (and, on a controller, sign
+    certificates every managed screen trusts), so exporting them needs
+    authentication turned on and the operator's current password, not
+    just a session someone may have left open.
+    """
+    if not settings['auth_backend']:
+        return 'turn on authentication before exporting the device keys.'
+    from anthias_server.lib.auth import _persisted_operator
+
+    operator = _persisted_operator()
+    current = request.POST.get('current_password', '')
+    if operator is None or not current or not operator.check_password(current):
+        return 'the current password is incorrect.'
+    return ''
+
+
+def _audit_key_export(request: HttpRequest, outcome: str, detail: str) -> None:
+    """Record a device-key export attempt in the audit log."""
+    from anthias_server.controller import service
+
+    user = getattr(request, 'user', None)
+    actor = user.get_username() if user and user.is_authenticated else ''
+    try:
+        service.audit(
+            'key export',
+            outcome,
+            node_name=str(settings['player_name'] or ''),
+            detail=detail,
+            actor=actor,
+        )
+    except Exception:
+        # The audit row is best effort; keep the attempt in the log.
+        logger.exception(
+            'Could not audit the device key export (%s: %s)', outcome, detail
+        )
 
 
 @authorized
@@ -2081,9 +2531,28 @@ def settings_backup(request: HttpRequest) -> HttpResponseBase:
     *sync* generator under ASGI (builds the whole archive before the
     first byte), which silently brought the timeout back — issue #3073.
     """
+    device_keys = None
+    if _checkbox(request, 'include_keys'):
+        refusal = _device_keys_refusal(request)
+        if refusal:
+            _audit_key_export(request, 'refused', refusal)
+            messages.error(request, f'Backup not created: {refusal}')
+            return redirect(reverse('anthias_app:settings') + '#backup')
+        # Opt-in and always encrypted: see lib.identity_backup.
+        from anthias_server.lib import identity_backup
+
+        try:
+            device_keys = identity_backup.pack_checked(
+                request.POST.get('keys_password', ''),
+                request.POST.get('keys_password_2', ''),
+            )
+        except identity_backup.IdentityBackupError as exc:
+            messages.error(request, f'Backup not created: {exc}')
+            return redirect(reverse('anthias_app:settings') + '#backup')
+        _audit_key_export(request, 'ok', 'device keys exported (encrypted)')
     filename = backup_helper.backup_archive_name(settings['player_name'])
     response = StreamingHttpResponse(
-        backup_helper.astream_backup(),
+        backup_helper.astream_backup(device_keys),
         content_type='application/x-tgz',
     )
     # content_disposition_header() RFC-8187-escapes the filename —
@@ -2093,6 +2562,26 @@ def settings_backup(request: HttpRequest) -> HttpResponseBase:
         as_attachment=True, filename=filename
     )
     return response
+
+
+def _report_recovery(
+    request: HttpRequest, keys: backup_helper.KeysRestore
+) -> None:
+    if keys == backup_helper.KeysRestore.RESTORED:
+        # New node certificate / CA: Caddy must serve and trust them.
+        management.sync_state()
+        messages.success(
+            request, "Recovery successful, including this device's keys."
+        )
+    elif keys == backup_helper.KeysRestore.SKIPPED:
+        messages.warning(
+            request,
+            'Recovery successful. The backup also holds device keys, '
+            'which were not restored: upload it again with its keys '
+            'password to restore them.',
+        )
+    else:
+        messages.success(request, 'Recovery successful.')
 
 
 @authorized
@@ -2116,8 +2605,13 @@ def settings_recover(request: HttpRequest) -> HttpResponse:
         with open(location, 'wb') as f:
             f.writelines(file_upload.chunks())
         try:
-            backup_helper.recover(location)
-            messages.success(request, 'Recovery successful.')
+            keys = backup_helper.recover(
+                location, request.POST.get('keys_password') or None
+            )
+            _report_recovery(request, keys)
+        except backup_helper.DeviceKeysError as exc:
+            logger.warning('Backup restore rejected: %s', exc)
+            messages.error(request, f'Nothing was restored: {exc}')
         except backup_helper.IncompatibleBackupError as exc:
             # Version mismatch is operator-actionable ("upgrade first"),
             # so surface the specific message rather than the generic one.
@@ -2233,9 +2727,9 @@ def login(request: HttpRequest) -> HttpResponse:
             return redirect(reverse('anthias_app:home'))
         else:
             messages.error(request, 'Invalid username or password')
-            return template(request, 'login.html', {'next': next_url})
+            return template(request, 'login.html', _login_context(next_url))
 
-    return template(request, 'login.html', {'next': next_url})
+    return template(request, 'login.html', _login_context(next_url))
 
 
 @require_http_methods(['GET'])

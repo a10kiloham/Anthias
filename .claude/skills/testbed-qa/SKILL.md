@@ -33,6 +33,7 @@ read-check-then-write, including re-acquiring after your *own* release. A blind
   (e.g. while a long build ran) another agent may have taken it. Re-read before
   re-writing; assume they grabbed it until the read proves otherwise.
 - **Release when done.** Clear or `rm /tmp/used-by` so others can take it.
+- **Bind-mount overlays: restore in the right order.** When testing with a `docker-compose.override.yml` that bind-mounts files from your home dir, remove the override and `docker compose up -d --force-recreate` the services *before* deleting the overlay files. Deleted first, a `restart: always` container comes back up and Docker recreates every missing mount source as a root-owned directory, which leaves undeletable junk for the next session.
 - **Restore what you changed** before releasing: swapped `AnthiasViewer` binary,
   injected assets, config edits. Keep a pristine copy at `AnthiasViewer.orig`; a
   binary hot-swap hits "Text file busy" while the process runs and needs a
@@ -154,7 +155,14 @@ For server/viewer/common Python changes on a full-stack testbed:
    `touch ~/.anthias/anthias.db`.
 4. **Restore to pristine:** `cd ~/anthias && docker compose up -d
    --force-recreate <services>` drops the overlay writable layer back to the
-   pinned image. Delete any injected assets first.
+   pinned image. Delete any injected assets first. **If the overlay carried a
+   migration, roll it back while the overlay is still mounted**
+   (`python -m anthias_server.manage migrate anthias_app <previous>` in the
+   server container):
+   the server applies it on start, and a NOT NULL column without a DB default
+   left behind makes every asset create on the pinned image fail. Undoing it
+   after the overlay is gone means hand-editing SQLite (drop the index and
+   column, delete the `django_migrations` row).
 
 **Never build the overlay from the shared working tree — extract from the commit
 object.** The dev-host checkout is shared across concurrent sessions and *will*

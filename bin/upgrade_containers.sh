@@ -164,6 +164,22 @@ if [[ -f /etc/anthias/proxy.env ]]; then
     set +a
 fi
 
+# One switch for error reporting. `analytics_opt_out` in anthias.conf
+# already turns off analytics and Anthias's own Sentry; wifi-connect
+# can't read that file, so the same answer is rendered into its
+# environment here. Re-deriving it on every run is what keeps the
+# opt-out after an upgrade, which a hand edit to docker-compose.yml
+# never did. The existence check covers an operator who pulled only
+# this script down: the portal then keeps reporting, as it did before.
+ANALYTICS_OPT_OUT_SCRIPT="${SCRIPT_DIR}/analytics_opt_out.sh"
+if [[ -x "${ANALYTICS_OPT_OUT_SCRIPT}" ]]; then
+    WIFI_CONNECT_NO_SENTRY="$("${ANALYTICS_OPT_OUT_SCRIPT}" \
+        "/home/${USER}/.anthias/anthias.conf")"
+else
+    WIFI_CONNECT_NO_SENTRY=false
+fi
+export WIFI_CONNECT_NO_SENTRY
+
 cat /home/${USER}/anthias/docker-compose.yml.tmpl \
     | envsubst \
     > /home/${USER}/anthias/docker-compose.yml
@@ -188,9 +204,21 @@ cat /home/${USER}/anthias/docker-compose.yml.tmpl \
 rm -f /home/${USER}/anthias/docker-compose.cec.override.yml
 
 COMPOSE_FILES=(-f /home/${USER}/anthias/docker-compose.yml)
+
+# anthias-caddy is part of docker-compose.yml on every install now, so
+# the override bin/enable_ssl.sh used to generate is obsolete, and
+# merging it would swap the signed anthias-caddy image back to upstream
+# Caddy with the old Caddyfile. Set it aside rather than deleting it.
+# The certificate it pointed at is carried over by anthias-server on
+# its next start (web_certificate.migrate_legacy_layout()): a BYO
+# certificate becomes the uploaded web certificate, a --domain setup
+# keeps Let's Encrypt for that domain (and its certificate, which lives
+# in the anthias-caddy-data volume both setups share), and the old
+# local-CA mode gives way to the screen's own certificate.
 SSL_OVERRIDE=/home/${USER}/anthias/docker-compose.ssl.override.yml
 if [[ -f "$SSL_OVERRIDE" ]]; then
-    COMPOSE_FILES+=(-f "$SSL_OVERRIDE")
+    mv -f "$SSL_OVERRIDE" "${SSL_OVERRIDE}.migrated"
+    echo "Retired ${SSL_OVERRIDE}; HTTPS is now built in."
 fi
 
 # On a memory-tight board, free RAM before pulling. `docker compose pull`
@@ -292,6 +320,51 @@ if [[ "$MODE" = "pull" ]]; then
         fi
     fi
 fi
+
+# anthias-caddy publishes host ports 443 (HTTPS) and 8443 (the
+# multi-screen machine-to-machine API) on every install, as well as 80.
+# Releases before built-in HTTPS published only 80, so an x86 host that
+# already runs a web server or VPN on 443 or 8443 would fail to start
+# Caddy, and with it the whole web interface. Say so up front, with the
+# owner where we can tell, instead of leaving only a compose error.
+# A warning, not a failure: the operator may be about to free the port,
+# and the bring-up below reports the real error if it is still taken.
+WEB_PORTS=(443 8443)
+
+# Prints what listens on TCP port $1 on the host, or nothing.
+function port_listener() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        sudo ss -Hltnp "sport = :${port}" 2>/dev/null || true
+    elif command -v netstat >/dev/null 2>&1; then
+        sudo netstat -ltnp 2>/dev/null \
+            | awk -v p=":${port}" '$4 ~ p"$" {print}' || true
+    elif command -v lsof >/dev/null 2>&1; then
+        sudo lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true
+    fi
+}
+
+function check_web_ports() {
+    local port listener
+    for port in "${WEB_PORTS[@]}"; do
+        listener="$(port_listener "${port}")"
+        [ -n "${listener}" ] || continue
+        # Our own Caddy (from the release being replaced) holds it:
+        # the bring-up recreates it, so nothing is in the way.
+        if sudo -E docker compose "${COMPOSE_FILES[@]}" \
+            port anthias-caddy "${port}" >/dev/null 2>&1; then
+            continue
+        fi
+        echo "WARNING: host port ${port} is already in use:" >&2
+        echo "${listener}" >&2
+        echo "Anthias's web front end (anthias-caddy) needs ports 80," \
+             "443 and 8443. Free port ${port} (stop or move the service" \
+             "using it), or Anthias's web interface won't start." \
+             "See https://anthias.screenly.io/docs/install/#ports-anthias-uses" >&2
+    done
+}
+
+check_web_ports
 
 # --remove-orphans sweeps containers that linger after a service is
 # renamed or removed from the compose file (e.g. legacy run-NNN sidecar

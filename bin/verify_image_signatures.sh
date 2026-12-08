@@ -24,7 +24,7 @@
 #     release.yml for the git tag it was cut from — the mirror moves
 #     the bytes to infrastructure the fork controls without taking
 #     over the vouching. The identity is derived from the pinned image
-#     tag (2026.10.13 must come from refs/tags/v2026.10.13), so a
+#     tag (2026.11.2 must come from refs/tags/v2026.11.2), so a
 #     signed image from some other release re-pushed under the pinned
 #     tag fails too. This one matters most: it runs with host
 #     networking.
@@ -34,8 +34,10 @@
 # and the daemon would not notice, whereas a digest names exactly the
 # bytes that are about to run.
 #
-# Images from any other publisher (the Caddy sidecar that enable_ssl.sh
-# adds, say) are not ours to vouch for, and are skipped.
+# anthias-caddy, the web front end every install runs,
+# is upstream Caddy rebuilt by docker-build.yaml and falls under the
+# first rule. Images from any other publisher are not ours to vouch
+# for, and are skipped.
 #
 # Exits non-zero if any of those images is unsigned, signed by someone
 # else, or can't be checked at all, and names each one on stderr.

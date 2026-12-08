@@ -24,7 +24,7 @@ set -euo pipefail
 
 GIT_SHORT_HASH=$(git rev-parse --short=7 HEAD)
 BOARDS=(pi2 pi3 pi3-64 pi4-64 pi5 x86 arm64)
-SERVICES=(server redis viewer)
+SERVICES=(server redis viewer caddy)
 
 retry() {
   local attempt

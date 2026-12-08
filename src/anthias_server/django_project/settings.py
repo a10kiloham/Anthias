@@ -98,16 +98,21 @@ IS_TEST = ENVIRONMENT == 'test' or _running_under_pytest
 # the events are not actionable for anyone but their author, who has
 # the traceback in their own terminal already.
 #
+# The same goes for an operator who opted out of analytics in
+# anthias.conf. `analytics_opt_out` is the one switch for everything
+# that reports home: GA telemetry (lib/telemetry.py), this, and Sentry
+# in the anthias-wifi-connect container, which upgrade_containers.sh
+# renders from the same key (bin/analytics_opt_out.sh).
+#
 # An explicit SENTRY_DSN still wins, so the integration stack — and a
-# developer who genuinely wants to exercise the reporting path — can
-# opt in deliberately.
+# developer who genuinely wants to exercise the reporting path, or an
+# operator reporting to their own Sentry — can opt in deliberately.
 _default_sentry_dsn = (
     ''
-    if IS_TEST or ENVIRONMENT == 'development'
-    else (
-        'https://da18c7bdab65c9adc4afcd311f5b6f09'
-        '@o4511522371534848.ingest.us.sentry.io/4511522375794688'
-    )
+    if IS_TEST
+    or ENVIRONMENT == 'development'
+    or device_settings['analytics_opt_out']
+    else 'https://bd967e3b72cadc28b293e9a8804714a4@sentry.srly.io/2'
 )
 
 
@@ -650,9 +655,10 @@ sentry_sdk.init(
     release=get_sentry_release(),
     # Request headers and user IPs are PII. Attach them only when the
     # operator hasn't opted out of analytics in anthias.conf — the
-    # same knob that gates GA telemetry (see lib/telemetry.py). Crash
-    # events themselves still flow; this gates only the PII
-    # enrichment. See
+    # same knob that gates GA telemetry (see lib/telemetry.py) and
+    # the default DSN above. With the default DSN an opt-out sends
+    # nothing at all; this still matters when SENTRY_DSN points at the
+    # operator's own project. See
     # https://docs.sentry.io/platforms/python/data-management/data-collected/
     send_default_pii=not device_settings['analytics_opt_out'],
 )
@@ -804,6 +810,7 @@ if getenv('ANTHIAS_SERVICE') != 'viewer':
         'drf_spectacular',
         'rest_framework',
         'anthias_server.api.apps.ApiConfig',
+        'anthias_server.controller.apps.ControllerConfig',
         'django.contrib.admin',
         'django.contrib.humanize',
         'django.contrib.sessions',
@@ -821,11 +828,19 @@ if getenv('ANTHIAS_SERVICE') != 'viewer':
 # closing bracket where S4502 actually raises its issue.
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # Multi-screen: on a managed screen's :8443 site, only its
+    # controller's (unrevoked) client certificate gets through. A no-op
+    # for every other request. See anthias_server/lib/management.py.
+    'anthias_server.lib.management.M2MClientCertMiddleware',
     # Fault-tolerant subclass of whitenoise's middleware: its startup
     # scan of STATIC_ROOT survives unreadable entries (a corrupted SD
     # card raising EUCLEAN bricked a device into a uvicorn crash-loop
     # — Sentry ANTHIAS-Y). See anthias_server/lib/whitenoise.py.
     'anthias_server.lib.whitenoise.ResilientWhiteNoiseMiddleware',
+    # Multi-screen: a managed screen's web interface (80/443) only
+    # shows "Managed by …" (and sign-in); its controller manages it.
+    # After WhiteNoise so that page still gets its stylesheets.
+    'anthias_server.lib.management.ManagedUILockdownMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     # Re-resolve + activate the operator-selected timezone per request
     # so a Settings change is live without a restart. After sessions so
@@ -1146,8 +1161,16 @@ FILE_UPLOAD_MAX_MEMORY_SIZE = 26_214_400
 # deploy and flip request.is_secure() — secure-cookied sessions would
 # then drop on the next plain-HTTP request, and redirects would point
 # at https:// URLs that don't exist.
-if getenv('FORWARDED_ALLOW_IPS'):
+BEHIND_TLS_PROXY = bool(getenv('FORWARDED_ALLOW_IPS'))
+if BEHIND_TLS_PROXY:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    # Behind Caddy the UI is HTTPS-only (:80 redirects everything but
+    # /api/*), so the session and CSRF cookies never need to cross the
+    # LAN in clear text. Without the flag the browser sends them on the
+    # first http://screen/ request, before the redirect, where anyone
+    # sniffing the network can lift the session.
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -1274,7 +1297,7 @@ APP_STORE_ALLOWED_HOST_SUFFIXES = [
 REST_FRAMEWORK = {
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'EXCEPTION_HANDLER': 'anthias_server.api.helpers.custom_exception_handler',
-    # Two auth paths for the JSON API.
+    # Three auth paths for the JSON API.
     #
     # Ordering matters: DRF tries authenticators in sequence and the
     # first one that recognises the request short-circuits the rest.
@@ -1301,11 +1324,17 @@ REST_FRAMEWORK = {
     #     open" contract holds even for clients that happen to carry
     #     a session cookie or a malformed Authorization header.
     #
-    # New integrations should use the bearer-token path coming in a
-    # follow-up PR (UI-managed personal tokens, not
-    # username/password exchange).
+    #   * BearerTokenAuthentication — ``Authorization: Bearer
+    #     <token>`` against the hashed, revocable tokens the operator
+    #     manages on the settings page. The path new integrations
+    #     should use. Same ``auth_backend`` gate. Listed after Basic
+    #     so the ``WWW-Authenticate`` challenge on a 401 (DRF takes
+    #     it from the first class) stays ``Basic`` for existing
+    #     clients, and before Session so an explicit header still
+    #     beats an incidental cookie.
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'anthias_server.lib.auth.DeprecatedBasicAuthentication',
+        'anthias_server.lib.auth.BearerTokenAuthentication',
         'anthias_server.lib.auth.GatedSessionAuthentication',
     ],
 }

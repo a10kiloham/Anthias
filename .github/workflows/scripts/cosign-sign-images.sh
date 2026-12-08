@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keyless-sign the server, viewer and redis images this board's buildx
+# Keyless-sign the server, viewer, redis and caddy images this board's buildx
 # job just pushed. Called twice from .github/workflows/docker-build.yaml
 # — once for GHCR (hard-fail) and once for Docker Hub (soft-fail via
 # continue-on-error).
@@ -43,8 +43,13 @@ declare -A DIGESTS=(
   [viewer]="${VIEWER_DIGEST}"
   [redis]="${REDIS_DIGEST}"
 )
+SERVICES=(server viewer redis)
+if [[ -n "${CADDY_DIGEST:-}" ]]; then
+  DIGESTS[caddy]="${CADDY_DIGEST}"
+  SERVICES+=(caddy)
+fi
 
-for service in server viewer redis; do
+for service in "${SERVICES[@]}"; do
   ref="${NAMESPACE}-${service}@${DIGESTS[${service}]}"
   echo "Signing ${ref}"
   retry cosign sign --yes "${ref}"

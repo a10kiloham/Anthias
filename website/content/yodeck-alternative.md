@@ -15,7 +15,7 @@ Neither is universally better, so here is a straight comparison rather than a sa
 | Cost, one screen | free | free |
 | Cost, more screens | free | from $8 per screen per month |
 | Where it runs | your hardware and network | Yodeck cloud |
-| Central dashboard for all content | no, one per device | yes |
+| Central dashboard for all content | one playlist for all screens on one network | yes |
 | Over-the-air updates | atomic, with rollback | in place, no rollback |
 | Base OS updated over the air | yes, whole image | reflash to change OS |
 | Import from your current platform | built-in Yodeck importer | n/a |
@@ -43,6 +43,7 @@ Anthias has no software cost at any number of screens. What it does have is labo
 ## Choose Anthias if
 
 - You want zero recurring cost, permanently.
+- You want automatic software and security updates without paying for them.
 - You do not want your signage depending on someone else's cloud, or network policy keeps your content on site.
 - You want the screen to keep playing through an internet outage.
 - You want [open source](https://github.com/Screenly/Anthias) software you can read, change, and keep running with no vendor risk.
@@ -73,23 +74,47 @@ would only produce broken assets here. The wizard lists anything it skips
 along with the reason rather than importing it half-way. Full detail is in the
 [import documentation](/docs/import-content/).
 
-## Updates, and the operating system underneath
+## Security: why Anthias over Yodeck
+
+A signage player sits on your network for years, usually in a lobby or a
+hallway nobody watches. What keeps it safe is how it gets updated, and that is
+where Anthias and Yodeck differ most.
 
 Anthias updates over the air atomically. It runs on balenaOS, which keeps two
 system partitions: a new version is written to the spare one and the device
 switches over only once the whole image is in place, rolling back on its own if
 anything goes wrong. The base operating system moves forward this way too, so a
 screen stays current without a site visit and without a half-applied update
-leaving it dark.
+leaving it dark. An Anthias screen doesn't get stuck on the software it shipped
+with.
 
-That last point is worth dwelling on, because it shows up in the operating
-system a device actually runs. A platform that cannot push a full-image update
-over the air tends to leave hardware on whatever it first shipped with. The
-Yodeck image for Raspberry Pi 2, 3 and 4, the current download at the time of
-writing, is built on Raspbian 10 "buster", which
+With our [disk image](/get-started/), you get automatic software and security
+updates, for free. A screen flashed from it receives every new Anthias release
+over the air as soon as it is online, with no account and no subscription.
+Nothing to schedule, and no site visits.
+
+Yodeck's Raspberry Pi images show what being stuck looks like. The image for
+Raspberry Pi 2, 3 and 4, the current download at the time of writing, is built
+on Raspbian 10 "buster", which
 [reached end of life in June 2024](https://www.debian.org/News/2024/20240615).
-We will leave you to draw your own conclusion about a signage device that ships
-today on a base OS past its support window.
+A device set up from it today starts on a base OS that no longer gets security
+fixes.
+
+The Raspberry Pi 5 image is newer, but far from patched. In November 2026,
+[a scan of every paid-for operating system in Raspberry Pi Imager](https://vpetersson.com/2026/11/23/state-of-the-commercial-raspberry-pi-ecosystem/)
+found that the Yodeck image is dated August 2026 but built on Debian 12.5
+from February 2024, with Chromium 125 from June 2024. Out of the box it carried
+3,266 known vulnerabilities outside the kernel, 208 of them critical and 1,201
+high, and Debian had already published a fix for 2,643 of them. SSH is on by
+default with root login allowed, and no automatic security updates are set up.
+Updates come only through Yodeck's own package mirror, so moving to a newer
+Debian release means reflashing the device. A screen that has updated itself
+since setup may be in better shape, but every new Yodeck screen starts from
+that image.
+
+You don't have to take our word for the Anthias side either. It is
+[open source](https://github.com/Screenly/Anthias), so you can read the code,
+see what goes into each release, and scan the image yourself.
 
 ## Try it on spare hardware
 
@@ -111,6 +136,6 @@ Not built in. Anthias plays images, videos and web pages, so anything you can bu
 
 ### How does Anthias handle several screens?
 
-Content is managed per device, each with its own dashboard. Two features keep that from becoming repetitive work: a whole fleet can be deployed and updated over the air through [Balena](/docs/balena/), and the backup file lets you configure one device and restore that setup onto the rest.
+With [multi-screen management](/docs/multi-screen/), one Anthias device acts as the controller for the other screens on your network: you change the playlist there, publish it to every screen, and see which screens are online and healthy. A whole fleet can also be deployed and updated over the air through [Balena](/docs/balena/), and the backup file lets you configure one device and restore that setup onto the rest.
 
-What Anthias does not offer is a single dashboard where you change tomorrow's playlist for every screen at once. If that specific workflow is what you need, a cloud platform priced per screen is the trade on offer.
+What Anthias does not offer is different playlists for different screens from one dashboard, or managing screens across sites over the internet. If that is the workflow you need, a cloud platform priced per screen is the trade on offer.

@@ -91,7 +91,12 @@ from anthias_server.app.models import (
     playlist_is_self_or_ancestor,
 )
 from anthias_server.app.playlist_eval import evaluate_playlist
-from anthias_server.lib import diagnostics, system_logs, wifi_connect
+from anthias_server.lib import (
+    diagnostics,
+    management,
+    system_logs,
+    wifi_connect,
+)
 from anthias_server.lib.auth import (
     AuthSettingsError,
     apply_auth_settings,
@@ -365,12 +370,10 @@ def _format_ip_urls(node_ip: str) -> list[str]:
             obj = ipaddress.ip_address(ip)
         except ValueError:
             continue
-        # NOSONAR (S5332): Anthias serves the admin UI on plain HTTP per
-        # CLAUDE.md; TLS is opt-in via the Caddy sidecar. The splash
-        # surfaces these URLs so the operator can click into the
-        # device's LAN UI — they must match how the device actually
-        # listens. Emitting https:// here would point at a port that
-        # isn't bound on a default install.
+        # NOSONAR (S5332): these values are part of the v2 API (the
+        # info endpoint and the splash page read them), so their shape
+        # stays as it was. They still work: anthias-caddy answers plain
+        # HTTP on :80 and redirects the UI to HTTPS.
         if isinstance(obj, ipaddress.IPv6Address):
             out.append(f'http://[{ip}]')  # NOSONAR
         else:
@@ -933,6 +936,11 @@ class DeviceSettingsViewV2(APIView):
                     from anthias_server.app.consumers import disconnect_all
 
                     disconnect_all()
+                if auth_change.backend_changed:
+                    # Management needs auth: turning auth off withdraws the
+                    # m2m site and the pairing code, turning it back on
+                    # restores them if "Allow management" is still set.
+                    management.sync_state()
             publisher = ViewerPublisher.get_instance()
             publisher.send_to_viewer('reload')
 
@@ -1484,32 +1492,36 @@ class InfoViewV2(InfoViewMixin):
     )
     @authorized
     def get(self, request: Request) -> Response:
-        viewlog = 'Not yet implemented'
-
-        # Calculate disk space
-        slash = statvfs('/')
-        free_space = filesizeformat(slash.f_bavail * slash.f_frsize)
-        display_power = r.get('display_power')
-
         return Response(
             {
-                'viewlog': viewlog,
-                'loadavg': diagnostics.get_load_avg()['15 min'],
-                'free_space': free_space,
-                'display_power': display_power,
+                'viewlog': 'Not yet implemented',
+                **self.health_payload(),
                 'up_to_date': is_up_to_date(),
-                'anthias_version': self.get_anthias_version(),
-                'device_model': self.get_device_model(),
-                'uptime': self.get_uptime(),
-                'memory': self.get_memory(),
-                'under_voltage': self.get_under_voltage(),
-                'storage': self.get_storage(),
                 'ip_addresses': self.get_ip_addresses(),
                 'mac_address': get_node_mac_address(),
                 'host_user': getenv('HOST_USER'),
                 'time': self.get_time(),
             }
         )
+
+    def health_payload(self) -> dict[str, Any]:
+        """The health fields of this response, without a request.
+
+        Also what a managed screen pushes to its controller
+        (``lib.push``), so both paths report the same values.
+        """
+        slash = statvfs('/')
+        return {
+            'loadavg': diagnostics.get_load_avg()['15 min'],
+            'free_space': filesizeformat(slash.f_bavail * slash.f_frsize),
+            'display_power': r.get('display_power'),
+            'anthias_version': self.get_anthias_version(),
+            'device_model': self.get_device_model(),
+            'uptime': self.get_uptime(),
+            'memory': self.get_memory(),
+            'under_voltage': self.get_under_voltage(),
+            'storage': self.get_storage(),
+        }
 
 
 class IntegrationsViewV2(APIView):

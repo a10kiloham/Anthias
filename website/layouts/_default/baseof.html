@@ -96,6 +96,10 @@
            reported as invalid markup. SoftwareSourceCode describes the
            project honestly and has no such requirement.
 
+           The G2 rating shown under the hero (data/rating.yaml) stays out
+           of the markup: Google's review snippet guidelines say not to
+           mark up ratings aggregated from other sites.
+
            Built as a dict and serialized with jsonify so every value is
            JSON-escaped in one place rather than hand-quoted. */ -}}
     {{ if .IsHome }}
@@ -177,6 +181,14 @@
       {{- $toolsOpts := dict "targetPath" "js/page-tools.js" "minify" true "target" "es2020" -}}
       {{- $tools := resources.Get "js/page-tools.ts" | js.Build $toolsOpts | fingerprint -}}
     <script defer src="{{ $tools.RelPermalink }}" integrity="{{ $tools.Data.Integrity }}"></script>
+    {{- end }}
+
+    {{- /* Docs search (partials/docs-search.html), on /docs/ and every
+           docs page. */ -}}
+    {{- if eq (string .Section) "docs" -}}
+      {{- $searchOpts := dict "targetPath" "js/docs-search.js" "minify" true "target" "es2020" -}}
+      {{- $search := resources.Get "js/docs-search.ts" | js.Build $searchOpts | fingerprint -}}
+    <script defer src="{{ $search.RelPermalink }}" integrity="{{ $search.Data.Integrity }}"></script>
     {{- end }}
 
     {{- /* Article structured data on individual docs pages */ -}}
