@@ -7,8 +7,10 @@ the only thing that decides what Caddy serves:
 * ``:80`` keeps answering ``/api/*`` over plain HTTP for one
   deprecation release, because a script that POSTs to
   ``http://screen/api/...`` breaks on a redirect (a 301 turns its POST
-  into a GET). Everything else redirects to HTTPS, except on balena
-  for the device's public URL (see ``BALENA_PUBLIC_URL_HOSTS``).
+  into a GET). Everything else redirects to HTTPS, except requests an
+  HTTPS-terminating reverse proxy forwarded (see
+  ``_behind_https_proxy_route``) and, on balena, the device's public
+  URL (see ``BALENA_PUBLIC_URL_HOSTS``).
 * ``:443`` serves the UI and API with the web certificate
   (``lib.web_certificate``): the operator's upload, a Let's Encrypt
   certificate, or by default the node certificate.
@@ -229,10 +231,40 @@ def _public_url_hosts() -> tuple[str, ...]:
     return BALENA_PUBLIC_URL_HOSTS if os.getenv('BALENA') else ()
 
 
+def _behind_https_proxy_route() -> dict[str, Any]:
+    """Serve the UI on :80 to a reverse proxy that terminated HTTPS.
+
+    An operator's own proxy (Caddy, nginx, Traefik) in front of the
+    screen takes HTTPS from the browser and wants to talk plain HTTP to
+    the screen. Redirecting those requests to ``https://<host>/`` sends
+    the browser straight back to the proxy, in a loop, and the proxy
+    cannot use :443 without speaking TLS to a self-signed certificate.
+    Every such proxy marks what it forwards with
+    ``X-Forwarded-Proto: https``, so that header is the signal: the
+    request is answered here, and the app is told it was HTTPS so
+    cookies and CSRF origin checks match the address in the browser.
+
+    A client on the LAN can send the header itself and get the UI over
+    plain HTTP. That gains it nothing it could not already reach on
+    :443; the redirect is there to move browsers to HTTPS, it is not
+    access control.
+    """
+    return {
+        'match': [{'header': {'X-Forwarded-Proto': ['https']}}],
+        'handle': [
+            {
+                'handler': 'subroute',
+                'routes': _ui_routes(hsts=False, forwarded_https=True),
+            }
+        ],
+        'terminal': True,
+    }
+
+
 def _http_server(
     http_port: int, public_url_hosts: tuple[str, ...] = ()
 ) -> dict[str, Any]:
-    routes: list[dict[str, Any]] = []
+    routes: list[dict[str, Any]] = [_behind_https_proxy_route()]
     if public_url_hosts:
         routes.append(
             {

@@ -132,6 +132,27 @@ do the next time upstream touches the area.
   edits the batch loop. Upstream's test "a drop mid-batch reopens the
   upload in progress" still passes unchanged.
 
+### Running behind your own reverse proxy
+
+- **Upstream:** port 80 redirects every UI request to
+  `https://<host>/`; only `/api/*` is answered there. A proxy that
+  takes HTTPS from the browser and forwards plain HTTP gets a redirect
+  loop, and the only way through is to make the proxy speak TLS to the
+  screen's self-signed certificate on 443. Upstream lifts the redirect
+  for balena's public device URLs only.
+- **Fork (2026-12-08):** port 80 also serves the UI, with no redirect,
+  to any request that carries `X-Forwarded-Proto: https`
+  (`_behind_https_proxy_route` in `lib/caddy.py`). Caddy, nginx and
+  Traefik set that header on what they forward after terminating TLS,
+  so pointing a proxy at `http://<screen>:80` works with no settings on
+  the screen. The app is told the request was HTTPS, so cookies and
+  CSRF origin checks match the browser's address.
+- **Cost:** a LAN client can send the header itself and get the UI over
+  plain HTTP. It could already reach the same UI on 443; the redirect
+  is not access control.
+- **On merge:** `_http_server` gains a first route; upstream's tests
+  that unpack `http['routes']` need the extra element.
+
 ### RTSP camera streams
 
 - **Upstream:** an `rtsp://` URL added by URL becomes a `streaming`

@@ -654,7 +654,8 @@ def test_http_server_keeps_api_and_redirects_ui(
     monkeypatch.delenv('BALENA', raising=False)
     http = _servers(caddy.build_config())['anthias_http']
 
-    api, redirect = http['routes']
+    proxied, api, redirect = http['routes']
+    assert proxied == caddy._behind_https_proxy_route()
     assert http['listen'] == [':80']
     assert api['match'] == [{'path': ['/api/*']}]
     assert api['handle'] == [caddy.proxy_handler()]
@@ -672,7 +673,7 @@ def test_http_server_serves_balena_public_url_without_redirect(
     monkeypatch.setenv('BALENA', '1')
     http = _servers(caddy.build_config())['anthias_http']
 
-    public, api, redirect = http['routes']
+    _proxied, public, api, redirect = http['routes']
     assert public['match'] == [{'host': ['*.balena-devices.com']}]
     assert public['terminal'] is True
     (subroute,) = public['handle']
@@ -690,6 +691,36 @@ def test_http_server_serves_balena_public_url_without_redirect(
     assert api['match'] == [{'path': ['/api/*']}]
     assert api['handle'] == [caddy.proxy_handler()]
     assert redirect['handle'][0]['status_code'] == 308
+
+
+def test_http_server_serves_the_ui_to_an_https_terminating_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An operator's own reverse proxy takes HTTPS from the browser and
+    # forwards plain HTTP to :80 with X-Forwarded-Proto: https. A
+    # redirect to https:// would send the browser back to the proxy in
+    # a loop, so those requests get the UI, and the app is told they
+    # were HTTPS.
+    monkeypatch.delenv('BALENA', raising=False)
+    http = _servers(caddy.build_config())['anthias_http']
+
+    proxied = http['routes'][0]
+    assert proxied['match'] == [{'header': {'X-Forwarded-Proto': ['https']}}]
+    assert proxied['terminal'] is True
+    (subroute,) = proxied['handle']
+    assert subroute['routes'] == caddy._ui_routes(
+        hsts=False, forwarded_https=True
+    )
+    proxy = subroute['routes'][-1]['handle'][-1]
+    assert proxy['headers']['request']['set'] == {
+        'X-Anthias-Listener': ['ui'],
+        'X-Forwarded-Proto': ['https'],
+    }
+    # No HSTS from here: the certificate the browser saw is the
+    # proxy's, and pinning is the proxy's decision.
+    assert 'Strict-Transport-Security' not in json.dumps(proxied)
+    # A request without the header is still redirected.
+    assert http['routes'][-1]['handle'][0]['status_code'] == 308
 
 
 def test_http_server_ignores_balena_hosts_off_balena(
@@ -720,8 +751,11 @@ def test_edge_limits_cap_only_small_body_routes() -> None:
         assert server['protocols'] == ['h1', 'h2']
         assert 'read_timeout' not in server
         assert 'write_timeout' not in server
-    # :80 carries /api/* uploads, so it has no body cap at all.
-    assert 'request_body' not in json.dumps(servers['anthias_http'])
+    # :80 carries /api/* uploads, so that route has no body cap at
+    # all. (The UI it serves to an HTTPS-terminating proxy keeps the
+    # same small-body caps as :443.)
+    http_routes = servers['anthias_http']['routes']
+    assert 'request_body' not in json.dumps(http_routes[1:])
     small, rest = servers['anthias_web']['routes']
     assert small['match'] == [{'path': list(caddy.SMALL_BODY_PATHS)}]
     assert '/settings/certificate/*' in caddy.SMALL_BODY_PATHS
