@@ -97,8 +97,10 @@ interface HomeAppData {
   // so openAdd() can reset them — and so a file dropped on the page can
   // open the modal straight onto the upload pane. Neither is reachable
   // from a child scope.
-  tab: 'uri' | 'file' | 'apps'
+  tab: 'uri' | 'file' | 'apps' | 'camera'
   addUri: string
+  addCameraUri: string
+  addCameraName: string
   editAsset: AssetEdit | null
   previewAsset: AssetEdit | null
   pendingDeleteId: string | null
@@ -367,6 +369,8 @@ function homeApp(): HomeAppData {
     mode: null,
     tab: 'uri',
     addUri: '',
+    addCameraUri: '',
+    addCameraName: '',
     editAsset: null,
     previewAsset: null,
     pendingDeleteId: null,
@@ -452,6 +456,8 @@ function homeApp(): HomeAppData {
       // is the one path every entry point goes through, so the form is
       // fresh however the last one ended.
       this.addUri = ''
+      this.addCameraUri = ''
+      this.addCameraName = ''
       // Exception: an upload the operator hid with the modal still runs,
       // and its progress UI lives on the file tab. Reopening is how they
       // check on it, so go there — the tab they happened to be looking

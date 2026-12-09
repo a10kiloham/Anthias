@@ -34,8 +34,8 @@
            are presentation so the tablist owns the tabs directly. {% endcomment %}
         <ul class="app-tabs mb-4" id="add-asset-nav-tabs"
           role="tablist" aria-label="Asset source"
-          @keydown.right.prevent="tab = {uri: 'file', file: 'apps', apps: 'uri'}[tab]; $nextTick(() => $el.querySelector('[aria-selected=true]').focus())"
-          @keydown.left.prevent="tab = {uri: 'apps', file: 'uri', apps: 'file'}[tab]; $nextTick(() => $el.querySelector('[aria-selected=true]').focus())">
+          @keydown.right.prevent="tab = {uri: 'file', file: 'apps', apps: 'camera', camera: 'uri'}[tab]; $nextTick(() => $el.querySelector('[aria-selected=true]').focus())"
+          @keydown.left.prevent="tab = {uri: 'camera', file: 'uri', apps: 'file', camera: 'apps'}[tab]; $nextTick(() => $el.querySelector('[aria-selected=true]').focus())">
           <li class="app-tab-item" role="presentation">
             <button type="button" id="tab-uri" role="tab"
               aria-controls="tabpanel-uri"
@@ -63,6 +63,15 @@
               <i class="ti ti-apps mr-1"></i>Apps
             </button>
           </li>
+          <li class="app-tab-item" role="presentation">
+            <button type="button" id="tab-camera" role="tab"
+              aria-controls="tabpanel-camera"
+              :aria-selected="tab === 'camera'" :tabindex="tab === 'camera' ? 0 : -1"
+              class="app-tab-link" :class="tab === 'camera' && 'active'"
+              @click="tab = 'camera'">
+              <i class="ti ti-device-cctv mr-1"></i>Camera
+            </button>
+          </li>
         </ul>
       </div>
 
@@ -81,12 +90,61 @@
             <input type="url" class="app-input" id="add-uri" name="uri" placeholder=" " required x-model="addUri">
             <label for="add-uri">Asset URL</label>
           </div>
-          <p class="muted-label m-0">Web pages, hosted images, hosted videos, and streaming URLs are all supported.</p>
+          <p class="muted-label m-0">
+            Web pages, hosted images, hosted videos, and streaming URLs are all supported.
+            For a live camera feed (<code>rtsp://</code>), use the
+            <button type="button" class="app-inline-link" @click="tab = 'camera'">Camera tab</button>.
+          </p>
         </div>
         <div class="modal-card__footer">
           <button type="button" class="app-btn app-btn-link" @click="closeModal()">Cancel</button>
           <button type="submit" id="add-form" class="app-btn app-btn-primary">
             <i class="ti ti-plus"></i><span>Add asset</span>
+          </button>
+        </div>
+      </form>
+      </div>
+
+      {% comment %} Camera tab: the same assets_create endpoint as the URL
+         tab, under its own field names (camera_uri / camera_name) so
+         the server knows to insist on a stream address, and so a bare
+         input[name="uri"] selector still finds exactly one input. The
+         address box is type="text", not "url": a camera address is
+         often copied without its rtsp:// prefix, and the server adds
+         it, so the browser's URL check would only get in the way.
+      {% endcomment %}
+      <div x-show="tab === 'camera'" id="tabpanel-camera" role="tabpanel" aria-labelledby="tab-camera">
+      <form
+        method="post"
+        action="{% url 'anthias_app:assets_create' %}"
+        hx-post="{% url 'anthias_app:assets_create' %}"
+        hx-target="#asset-table"
+        hx-swap="outerHTML"
+        hx-on::after-request="if (event.detail.successful) { window.dispatchEvent(new CustomEvent('asset-saved')); }"
+      >
+        {% csrf_token %}
+        <div class="modal-card__body" style="padding-top: 0">
+          <div class="app-floating mb-3">
+            <input type="text" class="app-input" id="add-camera-uri" name="camera_uri" placeholder=" " required
+              inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+              x-model="addCameraUri">
+            <label for="add-camera-uri">Camera stream address</label>
+          </div>
+          <div class="app-floating mb-3">
+            <input type="text" class="app-input" id="add-camera-name" name="camera_name" placeholder=" "
+              maxlength="255" autocomplete="off" x-model="addCameraName">
+            <label for="add-camera-name">Name (optional)</label>
+          </div>
+          <p class="muted-label m-0">
+            Paste the camera's RTSP address, login included, for example
+            <code>rtsp://user:password@192.168.1.20:554/stream1</code>.
+            The login is kept out of the asset's name and the logs.
+          </p>
+        </div>
+        <div class="modal-card__footer">
+          <button type="button" class="app-btn app-btn-link" @click="closeModal()">Cancel</button>
+          <button type="submit" id="add-camera-form" class="app-btn app-btn-primary">
+            <i class="ti ti-plus"></i><span>Add camera</span>
           </button>
         </div>
       </form>

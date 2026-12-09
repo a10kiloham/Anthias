@@ -1059,4 +1059,20 @@ describe('page-wide drag and drop', () => {
     expect(app.addUri).toBe('')
     await Bun.sleep(0)
   })
+
+  test('reopening the Add modal clears the Camera tab', () => {
+    const app = window.homeApp()
+    app.openAdd()
+    app.tab = 'camera'
+    app.addCameraUri = 'rtsp://user:secret@192.0.2.10:554/main'
+    app.addCameraName = 'Front door'
+    app.closeModal()
+    app.openAdd()
+
+    // A camera address carries a login; it must not be left sitting in
+    // a hidden form for whoever opens the modal next.
+    expect(app.addCameraUri).toBe('')
+    expect(app.addCameraName).toBe('')
+    expect(app.tab).toBe('uri')
+  })
 })

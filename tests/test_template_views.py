@@ -407,6 +407,101 @@ def test_assets_create_via_post(client: Client) -> None:
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(
+    ('uri', 'reason'),
+    [
+        ('not a url', 'Invalid URL'),
+        ('rtmp://example.com/live', 'RTMP streams are not supported'),
+    ],
+)
+def test_assets_create_refusal_reaches_the_modal_as_a_toast(
+    client: Client, uri: str, reason: str
+) -> None:
+    """The modal posts over htmx and only the table partial is swapped,
+    so the reason has to ride the HX-Trigger toast; a flash message
+    would not show until the next full page load."""
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer',
+        return_value=None,
+    ):
+        response = client.post(
+            reverse('anthias_app:assets_create'),
+            data={'uri': uri},
+            HTTP_HX_REQUEST='true',
+        )
+    assert not Asset.objects.exists()
+    assert reason in response.headers['HX-Trigger']
+
+
+def _post_camera(client: Client, **data: str) -> Any:
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer',
+        return_value=None,
+    ):
+        return client.post(
+            reverse('anthias_app:assets_create'),
+            data=data,
+            HTTP_HX_REQUEST='true',
+        )
+
+
+@pytest.mark.django_db
+def test_home_exposes_the_camera_tab(client: Client) -> None:
+    body = client.get(reverse('anthias_app:home')).content.decode()
+    assert 'id="tab-camera"' in body
+    assert 'name="camera_uri"' in body
+    # One input named "uri" in the modal, so the URL tab's selector
+    # stays unambiguous.
+    assert body.count('name="uri"') == 1
+
+
+@pytest.mark.django_db
+def test_camera_tab_adds_a_stream_under_the_given_name(
+    client: Client,
+) -> None:
+    """A camera address with a login (and punctuation in the password)
+    lands as a streaming asset; the name is the operator's, the URI is
+    kept whole for the player."""
+    uri = 'rtsp://viewer:pa!ss123@192.0.2.10:8561/front_door'
+    response = _post_camera(
+        client, camera_uri=f'  {uri} ', camera_name=' Front door '
+    )
+    assert response.status_code == 200
+    asset = Asset.objects.get(uri=uri)
+    assert asset.mimetype == 'streaming'
+    assert asset.name == 'Front door'
+    assert asset.is_enabled
+
+
+@pytest.mark.django_db
+def test_camera_tab_without_a_name_hides_the_login(client: Client) -> None:
+    uri = 'rtsp://viewer:secret@192.0.2.10:554/main'
+    _post_camera(client, camera_uri=uri)
+    asset = Asset.objects.get(uri=uri)
+    assert asset.name == 'rtsp://192.0.2.10:554/main'
+
+
+@pytest.mark.django_db
+def test_camera_tab_takes_a_bare_address_as_rtsp(client: Client) -> None:
+    _post_camera(client, camera_uri='192.0.2.10:554/stream1')
+    asset = Asset.objects.get(uri='rtsp://192.0.2.10:554/stream1')
+    assert asset.mimetype == 'streaming'
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'address',
+    ['', 'https://example.com/page', 'rtmp://example.com/live', 'rtsp://'],
+)
+def test_camera_tab_refuses_what_is_not_a_stream(
+    client: Client, address: str
+) -> None:
+    response = _post_camera(client, camera_uri=address)
+    assert not Asset.objects.exists()
+    assert 'not a camera stream address' in response.headers['HX-Trigger']
+
+
+@pytest.mark.django_db
 def test_assets_create_stamps_end_date_three_years_ahead(
     client: Client,
 ) -> None:

@@ -392,6 +392,20 @@ def assets_table_partial(request: HttpRequest) -> HttpResponse:
     return _render(request, '_asset_table.html', page_context.assets())
 
 
+def _camera_uri(raw: str) -> str:
+    """The address typed into the Add modal's Camera tab, as a URI.
+
+    Camera apps and NVRs often show the stream address without its
+    scheme (``192.168.1.20:554/stream1``), so a bare address is taken
+    to be RTSP. Anything that already names a scheme is left alone for
+    the caller to accept or refuse.
+    """
+    uri = raw.strip()
+    if uri and '://' not in uri:
+        uri = 'rtsp://' + uri
+    return uri
+
+
 @authorized
 @require_http_methods(['POST'])
 def assets_create(request: HttpRequest) -> HttpResponse:
@@ -416,23 +430,42 @@ def assets_create(request: HttpRequest) -> HttpResponse:
     )
     from anthias_server.app.models import Asset
 
-    uri = (request.POST.get('uri') or '').strip()
-    if not uri or not validate_url(uri):
-        # RTMP is a well-formed URL, but Qt6's QMediaPlayer can't open
-        # it (the FFmpeg backend sets a `timeout` option the rtmp
-        # protocol misreads as TCP listen mode), so the stream would
-        # only ever render black. validate_url already rejects it;
-        # give the operator a clear reason and a working alternative
-        # rather than the generic "Invalid URL".
-        if uri and urlparse(uri).scheme.lower() == 'rtmp':
-            messages.error(
-                request,
-                'RTMP streams are not supported. '
-                'Use an RTSP, HLS, or DASH URL instead.',
+    # The Add modal's Camera tab posts ``camera_uri`` (and an optional
+    # ``camera_name``) instead of ``uri``: the same endpoint, but the
+    # address has to be a live stream, and its errors say so.
+    is_camera = 'camera_uri' in request.POST
+    # Refusals go out as a toast, not a bare ``messages.error``: the
+    # modal posts over htmx, which only swaps the table partial, so a
+    # flash message would sit unseen until the next full page load.
+    error: str | None = None
+    if is_camera:
+        uri = _camera_uri(request.POST.get('camera_uri') or '')
+        if not validate_url(uri) or not is_streaming_uri(uri):
+            error = (
+                'That is not a camera stream address. It should look '
+                'like rtsp://user:password@camera-address:554/stream '
+                '(HLS .m3u8 and DASH .mpd links also work).'
             )
-        else:
-            messages.error(request, 'Invalid URL.')
-        return _asset_table_response(request)
+    else:
+        uri = (request.POST.get('uri') or '').strip()
+        if uri and urlparse(uri).scheme.lower() == 'rtmp':
+            # RTMP is a well-formed URL, but Qt6's QMediaPlayer can't
+            # open it (the FFmpeg backend sets a `timeout` option the
+            # rtmp protocol misreads as TCP listen mode), so the stream
+            # would only ever render black. validate_url rejects it;
+            # give the operator a clear reason and a working
+            # alternative rather than the generic "Invalid URL".
+            error = (
+                'RTMP streams are not supported. '
+                'Use an RTSP, HLS, or DASH URL instead.'
+            )
+        elif not uri or not validate_url(uri):
+            error = (
+                'Invalid URL. It needs to start with http://, https:// '
+                'or rtsp://.'
+            )
+    if error is not None:
+        return _asset_table_response(request, toast=('error', error))
 
     # Best-effort mimetype guess; default to webpage. Order matters:
     #
@@ -511,11 +544,14 @@ def assets_create(request: HttpRequest) -> HttpResponse:
     else:
         duration = settings['default_duration']
 
+    # The name is what every list, banner and API response shows, so a
+    # camera URL's login stays out of it; ``uri`` keeps it for the
+    # player. The Camera tab lets the operator name the feed up front.
+    name = uri_without_credentials(uri)
+    if is_camera:
+        name = (request.POST.get('camera_name') or '').strip() or name
     Asset.objects.create(
-        # The name is what every list, banner and API response shows,
-        # so a camera URL's login stays out of it; ``uri`` keeps it for
-        # the player.
-        name=uri_without_credentials(uri),
+        name=name,
         uri=uri,
         mimetype=mimetype,
         duration=duration,
