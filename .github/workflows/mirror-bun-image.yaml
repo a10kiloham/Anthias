@@ -84,7 +84,7 @@ jobs:
       # docker-compose.yml.tmpl: bump both in the same PR, then
       # dispatch this workflow BEFORE the compose change reaches
       # devices, so the mirrored tag exists before anything pulls it.
-      WIFI_CONNECT_TAG: 2026.11.2
+      WIFI_CONNECT_TAG: 2026.12.0
       SRC_IMAGE: ghcr.io/screenly-labs/wifi-connect
       DST_IMAGE: ghcr.io/a10kiloham/wifi-connect
     steps:

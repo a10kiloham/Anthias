@@ -1,6 +1,6 @@
 {
   "name": "anthias",
-  "version": "2026.12.0",
+  "version": "2026.12.1",
   "scripts": {
     "_build_note": "Alpine evaluates @click expressions against a `with(scope)`-style closure at runtime. Bun's --minify-identifiers renames internal Alpine vars (and our handler names in home.ts) in ways that break that lookup — silently. Stick to whitespace+syntax minification, which trims the bundle by half without touching identifiers.",
     "build:vendor": "bun build ./src/anthias_server/app/static/src/vendor.ts --outfile=./src/anthias_server/app/static/dist/js/vendor.js --target=browser --minify-whitespace --minify-syntax",
@@ -28,10 +28,10 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@alpinejs/focus": "^3.17.5",
-    "@fontsource/plus-jakarta-sans": "^5.3.0",
-    "@tabler/icons-webfont": "^3.54.0",
-    "alpinejs": "^3.17.5",
+    "@alpinejs/focus": "^3.17.6",
+    "@fontsource/plus-jakarta-sans": "^5.3.1",
+    "@tabler/icons-webfont": "^3.55.0",
+    "alpinejs": "^3.17.6",
     "flatpickr": "^4.6.13",
     "htmx.org": "^2.0.11",
     "leaflet": "^1.9.4",

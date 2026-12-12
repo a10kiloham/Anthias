@@ -24,7 +24,7 @@
 #     release.yml for the git tag it was cut from — the mirror moves
 #     the bytes to infrastructure the fork controls without taking
 #     over the vouching. The identity is derived from the pinned image
-#     tag (2026.11.2 must come from refs/tags/v2026.11.2), so a
+#     tag (2026.12.0 must come from refs/tags/v2026.12.0), so a
 #     signed image from some other release re-pushed under the pinned
 #     tag fails too. This one matters most: it runs with host
 #     networking.

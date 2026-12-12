@@ -6,8 +6,8 @@ different from upstream, so that after a merge you can tell which
 behavior is the fork's and which is upstream's, and what to check when
 upstream changes the same area.
 
-Last upstream merge: through upstream release **2026.12.0** and the
-commits after it up to `b852257a` (2026-12-08).
+Last upstream merge: through upstream release **2026.12.1** and the
+commits after it up to `8cc69410` (2026-12-11).
 
 How to read an entry: **Upstream** is what `Screenly/Anthias` ships,
 **Fork** is what this repository ships instead, **On merge** is what to
@@ -199,9 +199,10 @@ Both sides added migrations after `0007_asset_skip_ssl_verify`, so the
 | | `0011_management_check_code` |
 | | `0012_management_controller_spki` |
 | | `0013_asset_touch_home` |
+| `0014_merge_playlists_and_upstream` (joins the two) | `0014_device_identity` |
 
-`0014_merge_playlists_and_upstream` joins them. Files that share a
-number are fine: Django orders migrations by their `dependencies`, not
+`0015_merge_playlists_and_device_identity` joins them again. Files that
+share a number are fine: Django orders migrations by their `dependencies`, not
 by the number in the file name.
 
 **On merge:** every new upstream migration will depend on upstream's
@@ -240,10 +241,33 @@ has already applied.
   its two test files) came in with this merge and is harmless without
   the templates.
 
-## 4. Upstream changes in this merge that alter how a device behaves
+## 4. Upstream changes in recent merges that alter how a device behaves
 
 Nothing here is a fork difference. They are listed because they change
 what you see after upgrading a device.
+
+Merge of 2026-12-12 (upstream 2026.12.1):
+
+- **Host agent is now a Rust binary (upstream PR 3564).** The server
+  image carries it and `bin/upgrade_containers.sh` installs it on the
+  host with `bin/install_host_agent.sh` after the signature check. If
+  that step fails the upgrade stops and the containers stay on their
+  current release. The script takes whatever server image compose
+  resolves, so it works with the fork's image namespace unchanged.
+- **`wifi-connect` 2026.12.0 (upstream PR 3572).** The fork's pin, its
+  mirror workflow and the signature check are bumped to match. Run the
+  mirror workflow before upgrading a device.
+- **Device id moves into the database (upstream PR 3587)**, migration
+  `0014_device_identity`.
+- **Backup restore and upload image conversion run in the Rust
+  extension (upstream PRs 3563 and 3565)**, with the Python code kept as
+  the fallback. The fork's media-less backups are unaffected.
+- **Redis drops its append-only file when the card is full (upstream
+  PR 3579)** so the device keeps taking writes.
+- Several fixes for 1 GB boards, Celery time limits, and the viewer
+  restarting when its D-Bus session closes.
+
+Merge of 2026-12-08 (upstream 2026.12.0):
 
 - **HTTPS by default (upstream PR 3492).** A new `anthias-caddy`
   container owns ports 80 and 443. The web interface is served over
