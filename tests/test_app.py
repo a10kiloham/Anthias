@@ -635,7 +635,7 @@ def test_add_asset_via_url(reset_assets: None, page: Page) -> None:
     _wait_alpine(page, 'state.mode', 'add')
 
     page.locator('input[name="uri"]').fill('https://example.com')
-    page.locator('form[action*="assets/new"] button[type="submit"]').click()
+    page.locator('#add-form').click()
 
     _wait_db(
         lambda: Asset.objects.filter(uri='https://example.com').exists(),
@@ -662,7 +662,7 @@ def test_add_asset_url_field_is_empty_on_reopen(
     _wait_alpine(page, 'state.mode', 'add')
 
     page.locator('input[name="uri"]').fill('https://engadget.com')
-    page.locator('form[action*="assets/new"] button[type="submit"]').click()
+    page.locator('#add-form').click()
 
     _wait_db(
         lambda: Asset.objects.filter(uri='https://engadget.com').exists(),
