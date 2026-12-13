@@ -528,9 +528,23 @@
           {% comment %} App assets hide the machine launch URL (it's
              rebuilt from the config form below, not hand-edited); plain
              remote URLs still show it, uploads still collapse it. {% endcomment %}
-          <div class="app-floating mb-3" x-show="!isUploadedAsset && !isAppAsset">
-            <input type="text" class="app-input" id="edit-uri" :value="editAsset.uri" readonly>
-            <label for="edit-uri">Asset location</label>
+          {% comment %} Editable for remote assets, so a moved camera or
+             page is repointed here instead of deleted and re-added.
+             Disabled (so not posted) for uploads and apps, whose
+             location is not the operator's to type. Named asset_uri,
+             not uri, so the Add dialog's URL box stays the page's only
+             input with that name. {% endcomment %}
+          <div class="mb-3" x-show="!isUploadedAsset && !isAppAsset">
+            <div class="app-floating">
+              <input type="text" class="app-input" id="edit-uri" name="asset_uri"
+                inputmode="url" autocomplete="off" spellcheck="false" required
+                :value="editAsset.uri" :disabled="isUploadedAsset || isAppAsset">
+              <label for="edit-uri"
+                x-text="editAsset.mimetype === 'streaming' ? 'Camera stream address' : 'Address (URL)'"></label>
+            </div>
+            <p class="muted-label mt-2 mb-0" x-show="editAsset.mimetype === 'streaming'">
+              For example <code>rtsp://192.168.1.20:8554/front_door</code>. Saving a new address repoints this feed.
+            </p>
           </div>
 
           <div

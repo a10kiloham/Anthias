@@ -34,6 +34,9 @@
       </span>
       <span class="asset-cell-name__title">
         <span class="asset-cell-name__primary" title="{{ asset.name }}">{{ asset.name }}</span>
+        {% with address=asset|asset_address %}{% if address %}
+        <span class="asset-cell-name__address" title="{{ address }}">{{ address }}</span>
+        {% endif %}{% endwith %}
         {% if pills or asset|is_interactive_asset %}
         <span class="schedule-chips">
           {% for pill in pills %}

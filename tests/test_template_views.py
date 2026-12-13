@@ -5968,3 +5968,108 @@ def test_first_time_auth_setup_writes_the_operator_once(
     operator = User.objects.get(username='alice')
     assert operator.check_password('Correct-Horse-9')
     assert operator.is_staff and operator.is_superuser and operator.is_active
+
+
+# --- Seeing and changing a remote asset's address ---------------------
+
+
+def _remote_asset(**kwargs: Any) -> Any:
+    from anthias_server.app.models import Asset
+
+    fields: dict[str, Any] = {
+        'name': 'Yard',
+        'uri': 'rtsp://viewer:hunter2@192.0.2.10:554/yard',
+        'mimetype': 'streaming',
+        'duration': 30,
+        'is_enabled': True,
+        'play_order': 0,
+    }
+    fields.update(kwargs)
+    return Asset.objects.create(**fields)
+
+
+def _post_edit(client: Client, asset: Any, **data: str) -> Any:
+    with (
+        mock.patch('anthias_server.app.views.ViewerPublisher'),
+        mock.patch('anthias_server.app.consumers.notify_asset_update'),
+    ):
+        return client.post(
+            reverse('anthias_app:assets_update', args=[asset.asset_id]),
+            {'name': asset.name, 'duration': '30', **data},
+            headers={'HX-Request': 'true'},
+        )
+
+
+@pytest.mark.django_db
+def test_asset_row_shows_the_address_without_the_login(
+    client: Client,
+) -> None:
+    _remote_asset()
+    body = client.get(reverse('anthias_app:home')).content.decode()
+    assert 'asset-cell-name__address' in body
+    assert 'rtsp://192.0.2.10:554/yard' in body
+    # The login appears only in the edit payload, never in the row text.
+    assert '>rtsp://viewer:hunter2@' not in body
+
+
+@pytest.mark.django_db
+def test_playlist_row_shows_the_address_and_an_edit_link(
+    client: Client,
+) -> None:
+    asset = _remote_asset()
+    body = client.get(reverse('anthias_app:playlists')).content.decode()
+    assert 'rtsp://192.0.2.10:554/yard' in body
+    assert 'hunter2' not in body
+    assert f'?edit={asset.asset_id}' in body
+
+
+@pytest.mark.django_db
+def test_edit_repoints_a_camera(client: Client) -> None:
+    asset = _remote_asset()
+    _post_edit(client, asset, asset_uri='192.0.2.20:8554/yard_restream')
+    asset.refresh_from_db()
+    assert asset.uri == 'rtsp://192.0.2.20:8554/yard_restream'
+    assert asset.mimetype == 'streaming'
+    assert asset.name == 'Yard'
+
+
+@pytest.mark.django_db
+def test_edit_renames_an_asset_that_was_named_after_its_address(
+    client: Client,
+) -> None:
+    asset = _remote_asset(name='rtsp://192.0.2.10:554/yard')
+    _post_edit(client, asset, asset_uri='rtsp://192.0.2.20:8554/yard')
+    asset.refresh_from_db()
+    assert asset.name == 'rtsp://192.0.2.20:8554/yard'
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('uri', ['https://example.com/page', 'not a url', ''])
+def test_edit_refuses_a_camera_address_that_is_not_a_stream(
+    client: Client, uri: str
+) -> None:
+    asset = _remote_asset()
+    response = _post_edit(client, asset, asset_uri=uri)
+    asset.refresh_from_db()
+    assert asset.uri == 'rtsp://viewer:hunter2@192.0.2.10:554/yard'
+    assert 'not saved' in response.headers['HX-Trigger']
+
+
+@pytest.mark.django_db
+def test_edit_changes_a_web_page_address(client: Client) -> None:
+    asset = _remote_asset(
+        name='Page', uri='https://example.com/a', mimetype='webpage'
+    )
+    _post_edit(client, asset, asset_uri='https://example.com/b')
+    asset.refresh_from_db()
+    assert asset.uri == 'https://example.com/b'
+
+
+@pytest.mark.django_db
+def test_edit_never_moves_an_uploaded_file(client: Client) -> None:
+    asset = _remote_asset(
+        name='Clip', uri='/data/anthias_assets/abc.mp4', mimetype='video'
+    )
+    _post_edit(client, asset, asset_uri='https://example.com/other.mp4')
+    asset.refresh_from_db()
+    assert asset.uri == '/data/anthias_assets/abc.mp4'

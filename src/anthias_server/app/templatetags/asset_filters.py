@@ -103,6 +103,25 @@ def weekday_summary(days: Any) -> str:
 
 
 @register.filter
+def asset_address(asset: Any) -> str:
+    """The address a remote asset plays from, safe to show in a list.
+
+    Empty for uploads (a path under the asset directory means nothing
+    to an operator) and for store apps (their launch URL is rebuilt
+    from the app's settings form). Any ``user:password@`` login is
+    dropped: the edit dialog is where the full address is shown.
+    """
+    from anthias_common.utils import uri_without_credentials
+
+    uri = str(getattr(asset, 'uri', '') or '')
+    if '://' not in uri:
+        return ''
+    if (getattr(asset, 'metadata', None) or {}).get('app'):
+        return ''
+    return uri_without_credentials(uri)
+
+
+@register.filter
 def is_interactive_asset(asset: Any) -> bool:
     """Whether the asset list should mark this row as a touch-interactive
     page (SIRI-2498). Same strict check the viewer uses."""

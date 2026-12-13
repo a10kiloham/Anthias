@@ -440,7 +440,11 @@ def assets_create(request: HttpRequest) -> HttpResponse:
     error: str | None = None
     if is_camera:
         uri = _camera_uri(request.POST.get('camera_uri') or '')
-        if not validate_url(uri) or not is_streaming_uri(uri):
+        if (
+            not validate_url(uri)
+            or not is_streaming_uri(uri)
+            or any(c.isspace() for c in uri)
+        ):
             error = (
                 'That is not a camera stream address. It should look '
                 'like rtsp://user:password@camera-address:554/stream '
@@ -482,17 +486,7 @@ def assets_create(request: HttpRequest) -> HttpResponse:
     #      stream never plays.
     #   3. Extension heuristic last.
     is_youtube = is_youtube_url(uri)
-    if is_youtube:
-        mimetype = 'video'
-    elif is_streaming_uri(uri):
-        mimetype = 'streaming'
-    else:
-        mimetype = 'webpage'
-        lower = uri.lower()
-        if lower.endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg')):
-            mimetype = 'image'
-        elif lower.endswith(('.mp4', '.mov', '.mkv', '.webm', '.avi', '.flv')):
-            mimetype = 'video'
+    mimetype = 'video' if is_youtube else _remote_mimetype(uri)
 
     now = timezone.now()
     # New assets land at the end of the active playlist instead of
@@ -1010,6 +1004,62 @@ def assets_upload(request: HttpRequest) -> HttpResponse:
     )
 
 
+def _remote_mimetype(uri: str) -> str:
+    """Asset type for a remote address (YouTube is handled by callers)."""
+    from anthias_common.remote_video import is_streaming_uri
+
+    if is_streaming_uri(uri):
+        return 'streaming'
+    lower = uri.lower()
+    if lower.endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg')):
+        return 'image'
+    if lower.endswith(('.mp4', '.mov', '.mkv', '.webm', '.avi', '.flv')):
+        return 'video'
+    return 'webpage'
+
+
+def _apply_new_uri(asset: Any, raw: str) -> str | None:
+    """Point a remote ``asset`` at a new address.
+
+    Returns the message to show when the address is refused, else
+    ``None`` (also when there is nothing to change). The asset is
+    modified but not saved. The type never changes here: an address
+    that would be a different kind of content is refused, so a row
+    cannot drift from what the viewer will actually be asked to play.
+    """
+    from anthias_common.utils import uri_without_credentials, validate_url
+
+    old = asset.uri or ''
+    if '://' not in old or (asset.metadata or {}).get('app'):
+        return None
+    is_stream = asset.mimetype == 'streaming'
+    new = _camera_uri(raw) if is_stream else raw.strip()
+    if new == old:
+        return None
+    if not validate_url(new) or any(c.isspace() for c in new):
+        if is_stream:
+            return (
+                'That is not a camera stream address. It should look '
+                'like rtsp://camera-address:554/stream — not saved'
+            )
+        return (
+            'Invalid URL. It needs to start with http://, https:// '
+            'or rtsp:// — not saved'
+        )
+    kind = _remote_mimetype(new)
+    if kind != asset.mimetype:
+        return (
+            f'That address is a different kind of content ({kind}) '
+            f'than this {asset.mimetype} asset. Add it as a new asset '
+            'instead — not saved'
+        )
+    # A name that was only ever the old address follows the new one.
+    if asset.name == uri_without_credentials(old):
+        asset.name = uri_without_credentials(new)
+    asset.uri = new
+    return None
+
+
 @authorized
 @require_http_methods(['POST'])
 def assets_update(request: HttpRequest, asset_id: str) -> HttpResponse:
@@ -1020,6 +1070,14 @@ def assets_update(request: HttpRequest, asset_id: str) -> HttpResponse:
         return _asset_table_response(request)
 
     asset.name = request.POST.get('name', asset.name)
+    # A remote asset's address can be changed in place (a camera that
+    # moved, a page whose URL changed). Uploads and store apps never
+    # post ``asset_uri``: their input is disabled in the edit dialog, and the
+    # guard here covers a hand-crafted POST.
+    if 'asset_uri' in request.POST:
+        uri_error = _apply_new_uri(asset, request.POST.get('asset_uri') or '')
+        if uri_error is not None:
+            return _asset_table_response(request, toast=('error', uri_error))
     # mimetype is intentionally NOT pulled from the POST: it's derived
     # from the URI/file at create time, and accepting a client-supplied
     # update would let the row desync from the actual content (an image

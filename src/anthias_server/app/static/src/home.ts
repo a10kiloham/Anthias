@@ -389,6 +389,20 @@ function homeApp(): HomeAppData {
     bulkDeleteOpen: false,
 
     init(this: HomeAppData & { $watch: (k: string, cb: () => void) => void }) {
+      // The Playlists page links here with ?edit=<asset id> so its rows
+      // can reach the edit dialog, which only exists on this page. The
+      // row's own Edit button carries the asset, so click that; then
+      // drop the parameter so a reload doesn't reopen the dialog.
+      const editId = new URLSearchParams(window.location.search).get('edit')
+      if (editId) {
+        window.history.replaceState(null, '', window.location.pathname)
+        requestAnimationFrame(() => {
+          const row = Array.from(
+            document.querySelectorAll<HTMLElement>('tr[data-asset-id]'),
+          ).find(r => r.dataset.assetId === editId)
+          row?.querySelector<HTMLElement>('button[title="Edit"]')?.click()
+        })
+      }
       // Re-bind Flatpickr every time the edit modal opens. The
       // <template x-if> doesn't mount its children until the
       // expression is true, so defer to the next animation frame

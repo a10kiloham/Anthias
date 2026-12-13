@@ -693,6 +693,13 @@ label { text-align: left; }
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .asset-cell-name__address {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.75rem;
+    opacity: 0.7;
+  }
 }
 // -----------------------------------------------------------------------------
 // 6. Schedule chip
@@ -4046,8 +4053,18 @@ body.auth-body {
   }
 
   .playlist-items__actions {
-    width: 9rem;
+    width: 11.5rem;
     white-space: nowrap;
+  }
+
+  .playlist-items__address {
+    display: block;
+    max-width: 32rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.75rem;
+    color: var(--surface-text-muted);
   }
 
   .playlist-items__row--disabled td {

@@ -238,6 +238,9 @@
             {% if not entry.asset.is_enabled %}
             <span class="schedule-chip schedule-chip--disabled">Disabled</span>
             {% endif %}
+            {% with address=entry.asset|asset_address %}{% if address %}
+            <span class="playlist-items__address" title="{{ address }}">{{ address }}</span>
+            {% endif %}{% endwith %}
             {% else %}
             <strong>{{ entry.child.playlist.name }}</strong>
             <span class="schedule-chip schedule-chip--all">Playlist · {{ entry.child.entries|length }} item{{ entry.child.entries|length|pluralize }}</span>
@@ -248,6 +251,16 @@
             {% else %}{{ entry.child.total_seconds|humanize_duration }}{% endif %}
           </td>
           <td class="text-right playlist-items__actions">
+            {% if entry.asset %}
+            {% comment %} The edit dialog lives on the Schedule page;
+               ?edit= opens it there for this asset (home.ts). {% endcomment %}
+            <a class="app-btn app-btn-icon"
+               href="{% url 'anthias_app:home' %}?edit={{ entry.asset.asset_id }}"
+               title="Edit name, address and timing"
+               aria-label="Edit {{ entry.asset.name|default:'asset' }}">
+              <i class="ti ti-pencil"></i>
+            </a>
+            {% endif %}
             <form method="post" class="inline m-0"
                   action="{% url 'anthias_app:playlist_move_item' node.playlist.playlist_id entry.item.id %}"
                   hx-post="{% url 'anthias_app:playlist_move_item' node.playlist.playlist_id entry.item.id %}"
