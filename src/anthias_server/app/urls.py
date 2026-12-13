@@ -211,6 +211,11 @@ urlpatterns = [
         views.assets_preview,
         name='assets_preview',
     ),
+    path(
+        'assets/<str:asset_id>/snapshot/',
+        views.assets_snapshot,
+        name='assets_snapshot',
+    ),
 ]
 
 # Dev-only: the design-system demo page, rendering every token and every

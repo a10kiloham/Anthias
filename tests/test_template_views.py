@@ -6073,3 +6073,78 @@ def test_edit_never_moves_an_uploaded_file(client: Client) -> None:
     _post_edit(client, asset, asset_uri='https://example.com/other.mp4')
     asset.refresh_from_db()
     assert asset.uri == '/data/anthias_assets/abc.mp4'
+
+
+# --- Previewing a stream as stills ------------------------------------
+
+
+def _snapshot(client: Client, asset: Any, run: Any) -> Any:
+    with mock.patch(
+        'anthias_server.app.views.subprocess.run', side_effect=run
+    ) as patched:
+        response = client.get(
+            reverse('anthias_app:assets_snapshot', args=[asset.asset_id])
+        )
+    return response, patched
+
+
+@pytest.mark.django_db
+def test_snapshot_returns_one_frame_of_a_stream(client: Client) -> None:
+    asset = _remote_asset()
+    done = mock.Mock(returncode=0, stdout=b'\xff\xd8jpeg')
+    response, patched = _snapshot(client, asset, lambda *a, **k: done)
+    assert response.status_code == 200
+    assert response['Content-Type'] == 'image/jpeg'
+    assert response['Cache-Control'] == 'no-store'
+    assert response.content == b'\xff\xd8jpeg'
+    command = patched.call_args.args[0]
+    assert command[0] == 'ffmpeg'
+    assert command[command.index('-i') + 1] == asset.uri
+    assert command[command.index('-rtsp_transport') + 1] == 'tcp'
+    assert command[command.index('-skip_frame') + 1] == 'nokey'
+    assert 'shell' not in patched.call_args.kwargs
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('failure', ['exit', 'timeout', 'missing'])
+def test_snapshot_reports_a_stream_it_cannot_read(
+    client: Client, failure: str
+) -> None:
+    import subprocess
+
+    def run(*_args: Any, **_kwargs: Any) -> Any:
+        if failure == 'timeout':
+            raise subprocess.TimeoutExpired('ffmpeg', 15)
+        if failure == 'missing':
+            raise FileNotFoundError('ffmpeg')
+        return mock.Mock(returncode=1, stdout=b'')
+
+    response, _ = _snapshot(client, _remote_asset(), run)
+    assert response.status_code == 502
+
+
+@pytest.mark.django_db
+def test_snapshot_never_runs_for_anything_but_a_stream(
+    client: Client,
+) -> None:
+    clip = _remote_asset(
+        name='Clip', uri='/data/anthias_assets/abc.mp4', mimetype='video'
+    )
+    odd = _remote_asset(name='Odd', uri='-version', mimetype='streaming')
+    for asset in (clip, odd):
+        response, patched = _snapshot(client, asset, AssertionError)
+        assert response.status_code == 404
+        patched.assert_not_called()
+    missing = client.get(reverse('anthias_app:assets_snapshot', args=['nope']))
+    assert missing.status_code == 404
+
+
+@pytest.mark.django_db
+def test_stream_preview_uses_stills_and_playlist_rows_link_to_it(
+    client: Client,
+) -> None:
+    asset = _remote_asset()
+    home = client.get(reverse('anthias_app:home')).content.decode()
+    assert '/snapshot/?t=${tick}' in home
+    playlists = client.get(reverse('anthias_app:playlists')).content.decode()
+    assert f'?preview={asset.asset_id}' in playlists

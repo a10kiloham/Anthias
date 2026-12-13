@@ -389,18 +389,26 @@ function homeApp(): HomeAppData {
     bulkDeleteOpen: false,
 
     init(this: HomeAppData & { $watch: (k: string, cb: () => void) => void }) {
-      // The Playlists page links here with ?edit=<asset id> so its rows
-      // can reach the edit dialog, which only exists on this page. The
-      // row's own Edit button carries the asset, so click that; then
-      // drop the parameter so a reload doesn't reopen the dialog.
-      const editId = new URLSearchParams(window.location.search).get('edit')
-      if (editId) {
+      // The Playlists page links here with ?edit=<asset id> or
+      // ?preview=<asset id> so its rows can reach the edit and preview
+      // dialogs, which only exist on this page. The row's own button
+      // carries the asset, so click that; then drop the parameter so a
+      // reload doesn't reopen the dialog.
+      const query = new URLSearchParams(window.location.search)
+      const linked: [string | null, string][] = [
+        [query.get('edit'), 'Edit'],
+        [query.get('preview'), 'Preview'],
+      ]
+      const [linkedId, linkedButton] = linked.find(([id]) => id) ?? [null, '']
+      if (linkedId) {
         window.history.replaceState(null, '', window.location.pathname)
         requestAnimationFrame(() => {
           const row = Array.from(
             document.querySelectorAll<HTMLElement>('tr[data-asset-id]'),
-          ).find(r => r.dataset.assetId === editId)
-          row?.querySelector<HTMLElement>('button[title="Edit"]')?.click()
+          ).find(r => r.dataset.assetId === linkedId)
+          row
+            ?.querySelector<HTMLElement>(`button[title="${linkedButton}"]`)
+            ?.click()
         })
       }
       // Re-bind Flatpickr every time the edit modal opens. The

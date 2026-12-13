@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import uuid
 from contextlib import suppress
@@ -1836,6 +1837,82 @@ def assets_preview(request: HttpRequest, asset_id: str) -> HttpResponseBase:
     return stream_file_response(
         request, safe_path, as_attachment=False
     )  # lgtm [py/path-injection]
+
+
+# How long one still may take: connecting to the camera, waiting for
+# its next keyframe and decoding it. A feed that needs longer is shown
+# as unavailable; the preview dialog asks again a few seconds later.
+SNAPSHOT_TIMEOUT_S = 15
+# Wide enough for the preview dialog, small enough that a 4K camera
+# doesn't ship megabytes per refresh.
+SNAPSHOT_MAX_WIDTH = 1280
+
+
+@authorized
+@require_http_methods(['GET'])
+def assets_snapshot(request: HttpRequest, asset_id: str) -> HttpResponse:
+    """One current frame of a streaming asset, as a JPEG.
+
+    A browser cannot open ``rtsp://``, so the preview dialog shows
+    stills fetched here and asks for a new one every few seconds.
+    ffmpeg runs in this container; the camera's login (if any) stays
+    in the stored address and never reaches the browser.
+    """
+    from anthias_common.remote_video import is_streaming_uri
+    from anthias_common.utils import validate_url
+    from anthias_server.app.models import Asset
+
+    asset = Asset.objects.filter(asset_id=asset_id).first()
+    uri = (asset.uri or '') if asset is not None else ''
+    # Only a stored, valid stream address is ever handed to ffmpeg, so
+    # the argument cannot be an option or a local file.
+    if (
+        asset is None
+        or asset.mimetype != 'streaming'
+        or not validate_url(uri)
+        or not is_streaming_uri(uri)
+    ):
+        return HttpResponse(status=404)
+    command = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin']
+    if urlparse(uri).scheme.lower() == 'rtsp':
+        # TCP: a UDP session through a container bridge commonly loses
+        # the packets that carry the keyframe.
+        command += ['-rtsp_transport', 'tcp']
+    command += [
+        # Keyframes only. Joining a stream mid-way, the first frames
+        # refer to pictures that were never received and decode to a
+        # grey smear; the first keyframe is the first real picture.
+        '-skip_frame',
+        'nokey',
+        '-i',
+        uri,
+        '-an',
+        '-frames:v',
+        '1',
+        '-vf',
+        f"scale='min({SNAPSHOT_MAX_WIDTH},iw)':-2",
+        '-q:v',
+        '5',
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
+        'pipe:1',
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=SNAPSHOT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return HttpResponse(status=502)
+    if result.returncode != 0 or not result.stdout:
+        return HttpResponse(status=502)
+    response = HttpResponse(result.stdout, content_type='image/jpeg')
+    response['Cache-Control'] = 'no-store'
+    return response
 
 
 @authorized

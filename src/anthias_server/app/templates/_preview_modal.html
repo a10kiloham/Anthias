@@ -1,4 +1,4 @@
-{% comment %}Asset preview modal. Driven by the parent homeApp() Alpine state — previewAsset carries the JSON blob from to_json. Image/video render inline via /assets/<id>/preview; webpage/streaming load the source URI in a sandboxed iframe.{% endcomment %}
+{% comment %}Asset preview modal. Driven by the parent homeApp() Alpine state — previewAsset carries the JSON blob from to_json. Image/video render inline via /assets/<id>/preview; a webpage loads its source URI in a sandboxed iframe; a stream shows refreshing stills from /assets/<id>/snapshot/.{% endcomment %}
 <div
   x-show="previewAsset"
   x-cloak
@@ -32,7 +32,31 @@
           playsinline
         ></video>
       </template>
-      <template x-if="previewAsset && (previewAsset.mimetype === 'webpage' || previewAsset.mimetype === 'streaming')">
+      {% comment %} A browser cannot open rtsp://, so a stream is
+         previewed as stills from /assets/<id>/snapshot/. Each one is
+         requested only after the last finished (or failed), so a slow
+         camera is never asked for two at once. {% endcomment %}
+      <template x-if="previewAsset && previewAsset.mimetype === 'streaming'">
+        <div class="preview-snapshot" x-data="{ tick: 0, loaded: false, failed: false }">
+          <img
+            class="preview-media"
+            x-show="loaded"
+            :src="`/assets/${previewAsset.asset_id}/snapshot/?t=${tick}`"
+            :alt="`Current picture from ${previewAsset.name || 'the stream'}`"
+            @load="loaded = true; failed = false; setTimeout(() => tick++, 1000)"
+            @error="failed = true; setTimeout(() => tick++, 5000)"
+          >
+          <p class="preview-snapshot__status" x-show="!loaded && !failed" role="status">
+            <i class="ti ti-loader-2 app-cfg-spin" aria-hidden="true"></i>
+            Getting a picture from the camera…
+          </p>
+          <p class="preview-snapshot__status" x-show="failed" role="status">
+            <i class="ti ti-alert-triangle" aria-hidden="true"></i>
+            No picture from this stream. Check its address; trying again…
+          </p>
+        </div>
+      </template>
+      <template x-if="previewAsset && previewAsset.mimetype === 'webpage'">
         <iframe
           class="preview-media preview-media--frame"
           {% comment %}Shielded from a file drag in flight — see
@@ -47,11 +71,14 @@
       </template>
     </div>
     <div class="modal-card__footer">
-      <p class="muted-label m-0 mr-auto" x-show="previewAsset && (previewAsset.mimetype === 'webpage' || previewAsset.mimetype === 'streaming')">
+      <p class="muted-label m-0 mr-auto" x-show="previewAsset && previewAsset.mimetype === 'webpage'">
         Some sites refuse to load inside an iframe. Use Open in new tab if the preview is blank.
       </p>
+      <p class="muted-label m-0 mr-auto" x-show="previewAsset && previewAsset.mimetype === 'streaming'">
+        A still picture, refreshed every few seconds. The screen itself plays the live stream.
+      </p>
       <a
-        x-show="previewAsset"
+        x-show="previewAsset && previewAsset.mimetype !== 'streaming'"
         :href="!previewAsset ? '#' : (previewAsset.mimetype === 'webpage' || previewAsset.mimetype === 'streaming') ? previewAsset.uri : `/assets/${previewAsset.asset_id}/preview`"
         target="_blank"
         rel="noopener noreferrer"

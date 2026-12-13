@@ -252,8 +252,15 @@
           </td>
           <td class="text-right playlist-items__actions">
             {% if entry.asset %}
-            {% comment %} The edit dialog lives on the Schedule page;
-               ?edit= opens it there for this asset (home.ts). {% endcomment %}
+            {% comment %} The preview and edit dialogs live on the
+               Schedule page; ?preview= / ?edit= open them there for
+               this asset (home.ts). {% endcomment %}
+            <a class="app-btn app-btn-icon"
+               href="{% url 'anthias_app:home' %}?preview={{ entry.asset.asset_id }}"
+               title="Preview"
+               aria-label="Preview {{ entry.asset.name|default:'asset' }}">
+              <i class="ti ti-eye"></i>
+            </a>
             <a class="app-btn app-btn-icon"
                href="{% url 'anthias_app:home' %}?edit={{ entry.asset.asset_id }}"
                title="Edit name, address and timing"
