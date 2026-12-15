@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -10,7 +11,7 @@ from urllib.parse import quote
 
 from anthias_common.board import ARM64_DEVICE_TYPES
 from anthias_common.device_helper import get_device_type
-from anthias_common.utils import clamp_screen_rotation
+from anthias_common.utils import clamp_screen_rotation, uri_without_credentials
 from anthias_server.settings import settings
 from anthias_viewer.dbus_errors import is_session_bus_closed_error
 
@@ -611,10 +612,121 @@ def _build_video_options(uri: str) -> dict[str, Any]:
     return options
 
 
+# How long a camera gets to answer and deliver its stream description
+# before the slot is given up. Well under a typical 20-30 s slot.
+RTSP_RELAY_START_TIMEOUT_S = 10.0
+
+
+def _is_rtsp(uri: str) -> bool:
+    return uri.lower().startswith(('rtsp://', 'rtsps://'))
+
+
+def _port_is_bound(port: int) -> bool:
+    """True once something listens on ``127.0.0.1:port``.
+
+    Checked by trying to bind, not by connecting: the relay serves
+    exactly one client, and a probe connection would use it up.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(('127.0.0.1', port))
+        except OSError:
+            return True
+    return False
+
+
+class RtspRelay:
+    """Feeds an RTSP stream to the player as plain MPEG-TS over HTTP.
+
+    QtMultimedia seeks to the start of whatever it opens, and FFmpeg's
+    RTSP client turns that seek into a ``PAUSE`` request. go2rtc (the
+    restream server inside Frigate, among others) never answers
+    ``PAUSE``, so the player waits on the reply for as long as the
+    session lasts: no frame is shown and ``stopVideo`` blocks for half
+    a minute. A separate ``ffmpeg`` only ever sends ``PLAY``, and the
+    player sees an unseekable HTTP stream it has nothing to ask of.
+
+    The video is copied, not re-encoded; audio becomes AAC, the one
+    codec every camera's audio can be carried as in MPEG-TS. RTSP runs
+    over TCP: the viewer sits on a Docker bridge, where RTP over UDP is
+    not reliably routed back into the container.
+    """
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    def start(self, uri: str) -> str | None:
+        """Start relaying ``uri``; returns the local URL to play.
+
+        ``None`` when the stream did not come up in time. Raises
+        ``FileNotFoundError`` when there is no ``ffmpeg`` to run.
+        """
+        self.stop()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free:
+            free.bind(('127.0.0.1', 0))
+            port = free.getsockname()[1]
+        local_url = f'http://127.0.0.1:{port}/stream.ts'
+        command = [
+            'ffmpeg',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-nostdin',
+            '-rtsp_transport',
+            'tcp',
+            '-i',
+            uri,
+            '-map',
+            '0:v:0',
+            '-map',
+            '0:a:0?',
+            '-c:v',
+            'copy',
+            '-c:a',
+            'aac',
+            '-flush_packets',
+            '1',
+            '-f',
+            'mpegts',
+            '-listen',
+            '1',
+            local_url,
+        ]
+        self._proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # ffmpeg opens its input before its output, so the listening
+        # port appears only once the camera has answered.
+        deadline = time.monotonic() + RTSP_RELAY_START_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                break
+            if _port_is_bound(port):
+                return local_url
+            time.sleep(0.05)
+        self.stop()
+        return None
+
+    def stop(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
 class MPVMediaPlayer(MediaPlayer):
     def __init__(self) -> None:
         MediaPlayer.__init__(self)
         self.uri: str = ''
+        self._relay = RtspRelay()
         # No mpv subprocess any more — playback runs inside
         # AnthiasViewer via QtMultimedia (``QMediaPlayer`` +
         # ``QGraphicsVideoItem``), reached over D-Bus. Track local
@@ -643,6 +755,25 @@ class MPVMediaPlayer(MediaPlayer):
             )
             return
 
+        # RTSP goes through a local relay (see RtspRelay); everything
+        # else is opened by the player directly.
+        target = self.uri
+        if _is_rtsp(self.uri):
+            try:
+                relayed = self._relay.start(self.uri)
+            except FileNotFoundError:
+                # No ffmpeg in this image: play directly, as before.
+                relayed = self.uri
+            if relayed is None:
+                self._playing = False
+                logger.warning(
+                    'Stream %s did not start within %ss, skipping',
+                    uri_without_credentials(self.uri),
+                    RTSP_RELAY_START_TIMEOUT_S,
+                )
+                return
+            target = relayed
+
         try:
             # Route through the respawn-on-death wrapper: a webview
             # that crashed mid-playback is reaped + respawned and the
@@ -650,7 +781,7 @@ class MPVMediaPlayer(MediaPlayer):
             # the screen dark (Sentry ANTHIAS-1A). A non-webview-gone
             # error still surfaces here.
             _call_webview(
-                lambda: bus.playVideo(self.uri, _marshal_dbus_options(options))
+                lambda: bus.playVideo(target, _marshal_dbus_options(options))
             )
             self._playing = True
         except Exception as exc:
@@ -671,6 +802,7 @@ class MPVMediaPlayer(MediaPlayer):
         self._playing = False
         bus = get_browser_bus()
         if bus is None:
+            self._relay.stop()
             return
         try:
             _call_webview(lambda: bus.stopVideo())
@@ -678,6 +810,10 @@ class MPVMediaPlayer(MediaPlayer):
             if is_session_bus_closed_error(exc):
                 raise
             logger.exception('MPVMediaPlayer.stop failed')
+        finally:
+            # After the player has let go of it, so it is not left
+            # reading from a relay that has already gone.
+            self._relay.stop()
 
     def is_playing(self) -> bool:
         return self._playing

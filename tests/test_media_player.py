@@ -1477,3 +1477,134 @@ class TestPlayRoutesThroughWebviewWrapper:
         mpv.player.play()
         mpv.mock_bus.playVideo.assert_called_once()
         assert mpv.player.is_playing() is True
+
+
+# ---------------------------------------------------------------------------
+# RTSP relay: RTSP is handed to the player as a local HTTP stream
+# ---------------------------------------------------------------------------
+
+
+def _relay_proc(exited: bool = False) -> MagicMock:
+    proc = MagicMock()
+    proc.poll.return_value = 1 if exited else None
+    return proc
+
+
+def test_rtsp_plays_through_the_relay_not_directly(
+    mpv: _MPVFixtures,
+) -> None:
+    uri = 'rtsp://viewer:hunter2@192.0.2.10:8554/yard'
+    mpv.player.set_asset(uri, 30)
+    with (
+        patch(
+            'anthias_viewer.media_player.subprocess.Popen',
+            return_value=_relay_proc(),
+        ) as popen,
+        patch('anthias_viewer.media_player._port_is_bound', return_value=True),
+    ):
+        mpv.player.play()
+
+    command = popen.call_args.args[0]
+    assert command[0] == 'ffmpeg'
+    assert command[command.index('-i') + 1] == uri
+    assert command[command.index('-rtsp_transport') + 1] == 'tcp'
+    assert command[command.index('-c:v') + 1] == 'copy'
+    played = _last_play_uri(mpv.mock_bus)
+    assert played == command[-1]
+    assert played.startswith('http://127.0.0.1:')
+    assert mpv.player.is_playing()
+
+
+def test_other_sources_are_never_relayed(mpv: _MPVFixtures) -> None:
+    with patch('anthias_viewer.media_player.subprocess.Popen') as popen:
+        for uri in ('/data/a.mp4', 'https://example.com/live.m3u8'):
+            mpv.player.set_asset(uri, 30)
+            mpv.player.play()
+            assert _last_play_uri(mpv.mock_bus) == uri
+    popen.assert_not_called()
+
+
+def test_stream_that_never_starts_is_skipped_without_its_login_logged(
+    mpv: _MPVFixtures, caplog: pytest.LogCaptureFixture
+) -> None:
+    mpv.player.set_asset('rtsp://viewer:hunter2@192.0.2.10:8554/yard', 30)
+    proc = _relay_proc(exited=True)
+    with (
+        patch(
+            'anthias_viewer.media_player.subprocess.Popen', return_value=proc
+        ),
+        patch(
+            'anthias_viewer.media_player._port_is_bound', return_value=False
+        ),
+        caplog.at_level('WARNING'),
+    ):
+        mpv.player.play()
+
+    mpv.mock_bus.playVideo.assert_not_called()
+    assert not mpv.player.is_playing()
+    assert 'rtsp://192.0.2.10:8554/yard' in caplog.text
+    assert 'hunter2' not in caplog.text
+
+
+def test_stream_that_is_too_slow_is_stopped(mpv: _MPVFixtures) -> None:
+    mpv.player.set_asset('rtsp://192.0.2.10:8554/yard', 30)
+    proc = _relay_proc()
+    with (
+        patch(
+            'anthias_viewer.media_player.subprocess.Popen', return_value=proc
+        ),
+        patch(
+            'anthias_viewer.media_player._port_is_bound', return_value=False
+        ),
+        patch('anthias_viewer.media_player.RTSP_RELAY_START_TIMEOUT_S', 0.0),
+    ):
+        mpv.player.play()
+
+    proc.terminate.assert_called_once()
+    mpv.mock_bus.playVideo.assert_not_called()
+
+
+def test_rtsp_plays_directly_when_there_is_no_ffmpeg(
+    mpv: _MPVFixtures,
+) -> None:
+    uri = 'rtsp://192.0.2.10:8554/yard'
+    mpv.player.set_asset(uri, 30)
+    with patch(
+        'anthias_viewer.media_player.subprocess.Popen',
+        side_effect=FileNotFoundError('ffmpeg'),
+    ):
+        mpv.player.play()
+    assert _last_play_uri(mpv.mock_bus) == uri
+
+
+def test_stop_ends_the_relay_after_the_player(mpv: _MPVFixtures) -> None:
+    mpv.player.set_asset('rtsp://192.0.2.10:8554/yard', 30)
+    proc = _relay_proc()
+    order: list[str] = []
+    mpv.mock_bus.stopVideo.side_effect = lambda: order.append('player')
+    proc.terminate.side_effect = lambda: order.append('relay')
+    with (
+        patch(
+            'anthias_viewer.media_player.subprocess.Popen', return_value=proc
+        ),
+        patch('anthias_viewer.media_player._port_is_bound', return_value=True),
+    ):
+        mpv.player.play()
+    mpv.player.stop()
+    assert order == ['player', 'relay']
+
+
+def test_port_is_bound_sees_a_listener_without_connecting() -> None:
+    import socket
+
+    from anthias_viewer.media_player import _port_is_bound
+
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        assert _port_is_bound(port)
+        listener.settimeout(0.05)
+        with pytest.raises(TimeoutError):
+            listener.accept()
+    assert not _port_is_bound(port)
