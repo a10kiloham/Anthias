@@ -105,6 +105,11 @@ urlpatterns = [
         name='playlists_create',
     ),
     path(
+        'playlists/items/',
+        views.playlist_items_action,
+        name='playlist_items_action',
+    ),
+    path(
         'playlists/<str:playlist_id>/delete/',
         views.playlists_delete,
         name='playlists_delete',

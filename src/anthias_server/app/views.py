@@ -3351,6 +3351,118 @@ def playlist_move_item(
     return _playlists_response(request)
 
 
+PLAYLIST_ITEM_ACTIONS = frozenset(
+    {'move', 'copy', 'duplicate', 'remove', 'enable', 'disable'}
+)
+
+
+def _item_count(count: int) -> str:
+    return f'{count} item{"" if count == 1 else "s"}'
+
+
+@authorized
+@require_http_methods(['POST'])
+def playlist_items_action(request: HttpRequest) -> HttpResponse:
+    """One action on a selection of playlist rows, from any playlists.
+
+    The Playlists page posts here for a drag and drop (``move``, or
+    ``copy`` with a modifier key), for the bulk bar and for a row's
+    duplicate button. ``item_ids`` is a comma-separated list of
+    ``PlaylistItem`` ids in on-screen order. ``move`` and ``copy``
+    also take ``target_playlist_id`` and, optionally,
+    ``before_item_id``.
+    """
+    from anthias_server.app.helpers import (
+        duplicate_playlist_items,
+        place_playlist_items,
+    )
+    from anthias_server.app.models import Playlist, PlaylistItem
+
+    action = request.POST.get('action', '')
+    try:
+        item_ids = [
+            int(chunk)
+            for chunk in request.POST.get('item_ids', '').split(',')
+            if chunk.strip()
+        ]
+        before_raw = request.POST.get('before_item_id', '').strip()
+        before_item_id = int(before_raw) if before_raw else None
+    except ValueError:
+        return _playlists_response(
+            request, toast=('error', 'Could not read the selection')
+        )
+    if action not in PLAYLIST_ITEM_ACTIONS or not item_ids:
+        return _playlists_response(
+            request, toast=('error', 'Select at least one item first')
+        )
+
+    skipped: list[str] = []
+    if action in ('move', 'copy'):
+        target = Playlist.objects.filter(
+            playlist_id=request.POST.get('target_playlist_id', '')
+        ).first()
+        if target is None:
+            return _playlists_response(
+                request, toast=('error', 'Choose a playlist first')
+            )
+        count, skipped = place_playlist_items(
+            item_ids,
+            target,
+            before_item_id=before_item_id,
+            copy=action == 'copy',
+        )
+        where = 'Home' if target.is_default else f'“{target.name}”'
+        verb = 'Copied' if action == 'copy' else 'Moved'
+        done = f'{verb} {_item_count(count)} to {where}'
+    elif action == 'duplicate':
+        count, skipped = duplicate_playlist_items(item_ids)
+        done = f'Duplicated {_item_count(count)}'
+    else:
+        items = list(
+            PlaylistItem.objects.filter(id__in=item_ids).select_related(
+                'asset', 'child_playlist'
+            )
+        )
+        count = 0
+        if action == 'remove':
+            for item in items:
+                if item.child_playlist is not None:
+                    skipped.append(
+                        f'“{item.child_playlist.name}” is a playlist: '
+                        'use its delete button'
+                    )
+                    continue
+                item.delete()
+                count += 1
+            done = f'Removed {_item_count(count)}'
+        else:
+            enable = action == 'enable'
+            changed: set[str] = set()
+            for item in items:
+                subject = item.asset or item.child_playlist
+                if subject is None:
+                    continue
+                key = f'{type(subject).__name__}:{subject.pk}'
+                if key not in changed and subject.is_enabled != enable:
+                    subject.is_enabled = enable
+                    subject.save()
+                changed.add(key)
+                count += 1
+            done = (
+                f'{"Enabled" if enable else "Disabled"} {_item_count(count)}'
+            )
+
+    if count:
+        ViewerPublisher.get_instance().send_to_viewer('reload')
+    if skipped:
+        text = '. '.join(skipped)
+        return _playlists_response(
+            request,
+            toast=('error', f'{done}. {text}' if count else text),
+        )
+    return _playlists_response(request, toast=('success', done))
+
+
 @authorized
 @require_http_methods(['POST'])
 def playlist_order(request: HttpRequest, playlist_id: str) -> HttpResponse:

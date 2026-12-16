@@ -3,16 +3,24 @@
    hx-trigger pair for the background poll and the refresh event, and
    every write endpoint swaps it with hx-swap="outerHTML" so polling
    survives the swap.
+
+   The tree is one outline: the root playlist is shown as Home and a
+   nested playlist is a row of its parent that opens in place. The
+   bulk bar sits inside the wrapper so its playlist list is refreshed
+   by the same swap; playlists.ts keeps the selection across swaps.
 {% endcomment %}
 <div
   id="playlist-tree"
   hx-get="{% url 'anthias_app:playlists_tree' %}"
   hx-trigger="every 10s [window.playlistTreeIdle()], refresh-assets from:body"
   hx-swap="outerHTML"
+  data-items-url="{% url 'anthias_app:playlist_items_action' %}"
   class="flex flex-col gap-4"
 >
   {% for node in playlist_tree %}
-    {% include "_playlist_card.html" with node=node %}
+  <section class="surface playlist-root">
+    {% include "_playlist_card.html" with node=node item=None %}
+  </section>
   {% empty %}
   <section class="surface">
     <header class="surface__header">
@@ -20,4 +28,48 @@
     </header>
   </section>
   {% endfor %}
+
+  <div id="playlist-bulk" class="playlist-bulk" role="toolbar"
+       aria-label="Actions for the selected items" hidden>
+    <strong class="playlist-bulk__count" aria-live="polite"></strong>
+    <button type="button" class="app-btn app-btn-icon playlist-bulk__clear" data-bulk="clear"
+            title="Clear the selection" aria-label="Clear the selection">
+      <i class="ti ti-square-x"></i>
+    </button>
+    <button type="button" class="app-btn app-btn-light app-btn-pill" data-bulk="all"
+            title="Select every row of the playlists that hold the selection">
+      Select all
+    </button>
+    <span class="playlist-bulk__group">
+      <label class="sr-only" for="playlist-bulk-target">Playlist to move or copy to</label>
+      <select id="playlist-bulk-target" class="app-input">
+        {% for option in playlist_options %}
+        <option value="{{ option.playlist_id }}">{% if option.depth %}{% for _ in ''|center:option.depth %}– {% endfor %}{% endif %}{{ option.label }}</option>
+        {% endfor %}
+      </select>
+      <button type="button" class="app-btn app-btn-primary app-btn-pill" data-bulk="move" title="Move the selection to that playlist" aria-label="Move">
+        <i class="ti ti-arrow-right"></i><span>Move</span>
+      </button>
+      <button type="button" class="app-btn app-btn-light app-btn-pill" data-bulk="copy"
+              title="Add the selection to that playlist and keep it here too">
+        <i class="ti ti-copy"></i><span>Copy</span>
+      </button>
+    </span>
+    <span class="playlist-bulk__group">
+      <button type="button" class="app-btn app-btn-light app-btn-pill" data-bulk="duplicate"
+              title="Add each selected item again, right after itself">
+        <i class="ti ti-copy-plus"></i><span>Duplicate</span>
+      </button>
+      <button type="button" class="app-btn app-btn-light app-btn-pill" data-bulk="enable" title="Enable the selection" aria-label="Enable">
+        <i class="ti ti-player-play"></i><span>Enable</span>
+      </button>
+      <button type="button" class="app-btn app-btn-light app-btn-pill" data-bulk="disable" title="Disable the selection" aria-label="Disable">
+        <i class="ti ti-player-pause"></i><span>Disable</span>
+      </button>
+      <button type="button" class="app-btn app-btn-light app-btn-pill" data-bulk="remove"
+              title="Take the selection out of its playlists. The files are kept.">
+        <i class="ti ti-x"></i><span>Remove</span>
+      </button>
+    </span>
+  </div>
 </div>

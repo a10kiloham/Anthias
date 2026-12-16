@@ -5,6 +5,7 @@ from typing import Any
 
 import yaml
 from django.conf import settings as django_settings
+from django.db import transaction
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -12,10 +13,12 @@ from django.utils import timezone
 from anthias_common.paths import is_within
 from anthias_common.utils import get_video_duration
 from anthias_server.app.models import (
+    MAX_PLAYLIST_DEPTH,
     Asset,
     Playlist,
     PlaylistItem,
     get_default_playlist,
+    playlist_is_self_or_ancestor,
 )
 from anthias_server.app.page_context import navbar as _navbar_context
 from anthias_server.settings import ViewerPublisher, settings
@@ -270,6 +273,194 @@ def reorder_playlist_items(playlist: Playlist, ordered_ids: list[int]) -> None:
             changed.append(item)
     if changed:
         PlaylistItem.objects.bulk_update(changed, ['position'])
+
+
+def _playlist_level(playlist: Playlist) -> int:
+    """How many playlists deep ``playlist`` sits, the root being 1."""
+    level = 1
+    node = playlist
+    for _ in range(MAX_PLAYLIST_DEPTH + 1):
+        parent_item = getattr(node, 'parent_item', None)
+        if parent_item is None:
+            return level
+        node = parent_item.playlist
+        level += 1
+    return level
+
+
+def _playlist_height(
+    playlist: Playlist, budget: int = MAX_PLAYLIST_DEPTH
+) -> int:
+    """Levels in the subtree under ``playlist``, itself included."""
+    if budget <= 0:
+        return 1
+    children = [
+        item.child_playlist
+        for item in playlist.items.select_related('child_playlist')
+        if item.child_playlist is not None
+    ]
+    return 1 + max(
+        (_playlist_height(child, budget - 1) for child in children),
+        default=0,
+    )
+
+
+def _sync_play_order_from_default() -> None:
+    """Make ``Asset.play_order`` follow the Default playlist's item
+    order. The mirror in ``models`` re-sorts Default's asset items by
+    ``play_order`` on every asset save, so an order set on the
+    Playlists page has to be written back or the next save undoes it.
+    ``update()`` on purpose: no signals, no re-entry into the mirror.
+    """
+    seen: set[str] = set()
+    order = 0
+    for asset_id in (
+        get_default_playlist()
+        .items.filter(asset__isnull=False)
+        .order_by('position', 'id')
+        .values_list('asset_id', flat=True)
+    ):
+        if asset_id in seen:
+            continue
+        seen.add(asset_id)
+        Asset.objects.filter(asset_id=asset_id).update(play_order=order)
+        order += 1
+
+
+def _renumber(playlist: Playlist, sequence: list[PlaylistItem]) -> None:
+    changed = []
+    for position, item in enumerate(sequence):
+        if item.position != position:
+            item.position = position
+            changed.append(item)
+    if changed:
+        PlaylistItem.objects.bulk_update(changed, ['position'])
+    if playlist.is_default:
+        _sync_play_order_from_default()
+
+
+def place_playlist_items(
+    item_ids: list[int],
+    target: Playlist,
+    *,
+    before_item_id: int | None = None,
+    copy: bool = False,
+) -> tuple[int, list[str]]:
+    """Move (or copy) playlist items into ``target``.
+
+    The items land together, in the order given, before the item
+    ``before_item_id`` of ``target`` or at its end. One call covers a
+    reorder inside a playlist, a move between playlists and nesting a
+    playlist, so drag and drop and the bulk actions share one path.
+
+    A copy is another occurrence of the same asset: no file is cloned.
+    Playlists have one parent, so a playlist row can be moved but not
+    copied, and it is refused where it would sit inside itself or
+    below ``MAX_PLAYLIST_DEPTH``. Returns how many items were placed
+    and one sentence for each item that was skipped.
+    """
+    found = {
+        item.id: item
+        for item in PlaylistItem.objects.filter(
+            id__in=item_ids
+        ).select_related('asset', 'child_playlist', 'playlist')
+    }
+    skipped: list[str] = []
+    accepted: list[PlaylistItem] = []
+    target_level = _playlist_level(target)
+    for item_id in dict.fromkeys(item_ids):
+        item = found.get(item_id)
+        if item is None:
+            continue
+        child = item.child_playlist
+        if child is not None:
+            if copy:
+                skipped.append(
+                    f'“{child.name}” is a playlist: it can be moved, '
+                    'not copied'
+                )
+                continue
+            if playlist_is_self_or_ancestor(child, target):
+                skipped.append(f'“{child.name}” cannot go inside itself')
+                continue
+            if target_level + _playlist_height(child) > MAX_PLAYLIST_DEPTH:
+                skipped.append(f'“{child.name}” would be nested too deep')
+                continue
+        accepted.append(item)
+    if not accepted:
+        return 0, skipped
+
+    with transaction.atomic():
+        if copy:
+            placed = [
+                PlaylistItem(playlist=target, asset=item.asset, position=0)
+                for item in accepted
+            ]
+            for new_item in placed:
+                new_item.save()
+            moving: set[int] = set()
+        else:
+            placed = accepted
+            moving = {item.id for item in accepted}
+            sources = {item.playlist_id: item.playlist for item in accepted}
+            PlaylistItem.objects.filter(id__in=moving).update(playlist=target)
+            for item in placed:
+                item.playlist = target
+        placed_ids = {item.id for item in placed}
+        rest = [
+            item
+            for item in target.items.order_by('position', 'id')
+            if item.id not in placed_ids
+        ]
+        index = next(
+            (i for i, item in enumerate(rest) if item.id == before_item_id),
+            len(rest),
+        )
+        _renumber(target, rest[:index] + placed + rest[index:])
+        if not copy:
+            for source in sources.values():
+                if source.playlist_id != target.playlist_id:
+                    _renumber(
+                        source,
+                        list(source.items.order_by('position', 'id')),
+                    )
+    return len(placed), skipped
+
+
+def duplicate_playlist_items(item_ids: list[int]) -> tuple[int, list[str]]:
+    """Give each asset item another occurrence directly after itself,
+    in its own playlist. Playlist rows are skipped (one parent each).
+    """
+    items = list(
+        PlaylistItem.objects.filter(id__in=item_ids).select_related(
+            'asset', 'child_playlist', 'playlist'
+        )
+    )
+    skipped = [
+        f'“{item.child_playlist.name}” is a playlist: it cannot be duplicated'
+        for item in items
+        if item.child_playlist is not None
+    ]
+    wanted = {item.id for item in items if item.asset is not None}
+    if not wanted:
+        return 0, skipped
+    with transaction.atomic():
+        for playlist in {
+            item.playlist_id: item.playlist for item in items
+        }.values():
+            sequence: list[PlaylistItem] = []
+            for item in playlist.items.order_by('position', 'id'):
+                sequence.append(item)
+                if item.id in wanted:
+                    sequence.append(
+                        PlaylistItem.objects.create(
+                            playlist=playlist,
+                            asset=item.asset,
+                            position=item.position,
+                        )
+                    )
+            _renumber(playlist, sequence)
+    return len(wanted), skipped
 
 
 def save_schedule_ordering(refs: list[str]) -> None:

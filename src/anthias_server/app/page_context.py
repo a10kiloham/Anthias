@@ -977,8 +977,27 @@ def playlists() -> dict[str, Any]:
             'asset_count': asset_count,
         }
 
+    tree = [build_node(p, 0) for p in roots]
+
+    def options(node: dict[str, Any]) -> list[dict[str, Any]]:
+        playlist = node['playlist']
+        rows = [
+            {
+                'playlist_id': playlist.playlist_id,
+                'label': 'Home' if playlist.is_default else playlist.name,
+                'depth': node['depth'],
+            }
+        ]
+        for entry in node['entries']:
+            if entry['child'] is not None:
+                rows.extend(options(entry['child']))
+        return rows
+
     return {
-        'playlist_tree': [build_node(p, 0) for p in roots],
+        'playlist_tree': tree,
+        # Every playlist in tree order, for the bulk bar's "move to"
+        # list. The root is shown as Home whatever its stored name.
+        'playlist_options': [row for node in tree for row in options(node)],
         # Pickers: any asset can be added anywhere (occurrences are
         # M:N). Nestable playlists are the top-level Schedule rows —
         # Default's children (nesting MOVES them out of the Schedule

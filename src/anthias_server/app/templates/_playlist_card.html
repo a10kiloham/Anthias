@@ -1,34 +1,38 @@
 {% load asset_filters %}
-{% comment %} One playlist card; includes itself for nested playlists
-   (Django template recursion via include is safe here — the context
-   builder caps the tree at MAX_PLAYLIST_DEPTH). Expects `node` =
-   {playlist, entries, depth, can_nest, total_seconds, asset_count}
-   from page_context.playlists().
+{% comment %} One playlist, drawn as a group: a header line and the
+   list of what is inside it. A nested playlist is a row of its
+   parent's list, and this template includes itself there, so the
+   playlist appears once, in its place (the context builder caps the
+   tree at MAX_PLAYLIST_DEPTH). Expects `node` = {playlist, entries,
+   depth, total_seconds, asset_count} from page_context.playlists()
+   and `item`, the PlaylistItem that holds this playlist in its
+   parent (None for the root, which is shown as Home).
 
-   Layout follows the patterns the mainstream signage managers
-   converge on: a compact header with item-count + total-runtime
-   readout, a searchable checkbox picker for bulk asset adds, rows
-   with thumbnails and per-item durations, drag handles for reorder.
+   Every row carries a checkbox and a drag handle whether or not it
+   is enabled; playlists.ts turns those into the bulk bar and into
+   moves between playlists.
 {% endcomment %}
 {% with st=node.playlist|playback_status %}
-<section
-  class="surface playlist-card {% if node.playlist.is_enabled %}surface--active{% endif %}"
-  {% if node.depth %}style="margin-left: {{ node.depth }}rem"{% endif %}
-  {% comment %} Cards start collapsed; playlistCard() (playlists.ts)
-     remembers which ones the operator expanded so the state survives
-     the 10 s poll's outerHTML swap of the whole tree. {% endcomment %}
-  x-data="playlistCard('{{ node.playlist.playlist_id }}')"
+<div
+  class="playlist-group {% if node.playlist.is_default %}playlist-group--home{% endif %} {% if not node.playlist.is_enabled %}playlist-group--disabled{% endif %}"
+  x-data="playlistCard('{{ node.playlist.playlist_id }}', {% if node.playlist.is_default %}true{% else %}false{% endif %})"
   data-playlist-id="{{ node.playlist.playlist_id }}"
 >
-  <header class="surface__header playlist-card__header">
+  <header class="playlist-head" data-drop-into="{{ node.playlist.playlist_id }}">
+    {% if item %}
+    <button type="button" class="drag-handle" data-drag-handle
+            title="Drag to move. Arrow keys reorder."
+            aria-label="Move {{ node.playlist.name }}: drag, or press the up or down arrow">
+      <i class="ti ti-grip-vertical"></i>
+    </button>
+    <input type="checkbox" class="app-check-input playlist-check" data-select-item="{{ item.id }}"
+           aria-label="Select playlist {{ node.playlist.name }}">
+    {% endif %}
     <button type="button" class="playlist-card__title" @click="open = !open"
             :aria-expanded="open ? 'true' : 'false'">
       <i class="ti ti-chevron-right playlist-card__caret" :class="open && 'is-open'"></i>
-      <i class="ti {% if node.playlist.is_default %}ti-home{% else %}ti-list-details{% endif %}"></i>
-      <h2>{{ node.playlist.name }}</h2>
-      {% if node.playlist.is_default %}
-        <span class="schedule-chip schedule-chip--all" title="Assets added outside a playlist land here">Default</span>
-      {% endif %}
+      <i class="ti {% if node.playlist.is_default %}ti-home{% else %}ti-playlist{% endif %}"></i>
+      <h2>{% if node.playlist.is_default %}Home{% else %}{{ node.playlist.name }}{% endif %}</h2>
       {% if not node.playlist.repeat %}
         <span class="schedule-chip schedule-chip--time" title="Plays its content once per schedule window, then waits for the next window"><i class="ti ti-repeat-off"></i> Play once</span>
       {% endif %}
@@ -50,10 +54,10 @@
             hx-target="#playlist-tree" hx-swap="outerHTML">
         {% csrf_token %}
         <div class="app-check app-switch activity-toggle m-0"
-             title="{% if node.playlist.is_enabled %}Disable{% else %}Enable{% endif %} this playlist">
+             title="{% if node.playlist.is_enabled %}Disable{% else %}Enable{% endif %} {% if node.playlist.is_default %}everything{% else %}this playlist{% endif %}">
           <input type="checkbox" class="app-check-input"
                  {% if node.playlist.is_enabled %}checked{% endif %}
-                 aria-label="Toggle playlist"
+                 aria-label="Toggle {% if node.playlist.is_default %}Home{% else %}{{ node.playlist.name }}{% endif %}"
                  onchange="this.form.requestSubmit()">
         </div>
       </form>
@@ -63,21 +67,21 @@
             hx-post="{% url 'anthias_app:playlists_toggle_repeat' node.playlist.playlist_id %}"
             hx-target="#playlist-tree" hx-swap="outerHTML">
         {% csrf_token %}
-        <button type="submit" class="app-btn app-btn-light app-btn-pill"
+        <button type="submit" class="app-btn app-btn-icon"
                 title="{% if node.playlist.repeat %}Currently repeats — switch to play-once-per-window{% else %}Currently plays once per window — switch to repeat{% endif %}">
           <i class="ti {% if node.playlist.repeat %}ti-repeat{% else %}ti-repeat-off{% endif %}"></i>
         </button>
       </form>
 
-      <button type="button" class="app-btn app-btn-light app-btn-pill"
+      <button type="button" class="app-btn app-btn-icon"
               @click="scheduleOpen = !scheduleOpen; if (scheduleOpen) { open = true; addOpen = false }"
               title="Active hours (weekdays and time of day)">
         <i class="ti ti-clock"></i>
       </button>
 
-      <button type="button" class="app-btn app-btn-primary app-btn-pill"
+      <button type="button" class="app-btn app-btn-light app-btn-pill"
               @click="addOpen = !addOpen; if (addOpen) { open = true; scheduleOpen = false }"
-              title="Add content">
+              title="Add assets to {% if node.playlist.is_default %}Home{% else %}this playlist{% endif %}">
         <i class="ti ti-plus"></i><span>Add</span>
       </button>
 
@@ -85,10 +89,10 @@
       <form method="post" class="inline m-0"
             action="{% url 'anthias_app:playlists_delete' node.playlist.playlist_id %}"
             hx-post="{% url 'anthias_app:playlists_delete' node.playlist.playlist_id %}"
-            hx-confirm="Delete playlist “{{ node.playlist.name }}”? Its assets are kept; nested playlists become top-level."
+            hx-confirm="Delete playlist “{{ node.playlist.name }}”? Its assets are kept; playlists inside it move to Home."
             hx-target="#playlist-tree" hx-swap="outerHTML">
         {% csrf_token %}
-        <button type="submit" class="app-btn app-btn-light app-btn-pill" title="Delete playlist">
+        <button type="submit" class="app-btn app-btn-icon" title="Delete playlist">
           <i class="ti ti-trash"></i>
         </button>
       </form>
@@ -185,142 +189,95 @@
         {% endfor %}
       </div>
     </form>
+  </div>
 
-    {% if node.can_nest and nestable_playlists %}
-    <form method="post"
-          action="{% url 'anthias_app:playlist_nest' node.playlist.playlist_id %}"
-          hx-post="{% url 'anthias_app:playlist_nest' node.playlist.playlist_id %}"
-          hx-target="#playlist-tree" hx-swap="outerHTML"
-          class="flex items-center gap-2 m-0 mt-3">
-      {% csrf_token %}
-      <select class="app-input" name="child_playlist_id" required>
-        <option value="" disabled selected>Nest a playlist…</option>
-        {% for candidate in nestable_playlists %}
-        {% if candidate.playlist_id != node.playlist.playlist_id %}
-        <option value="{{ candidate.playlist_id }}">{{ candidate.name }}</option>
+  <ul class="playlist-items" x-show="open" x-cloak
+      data-playlist-id="{{ node.playlist.playlist_id }}">
+    {% for entry in node.entries %}
+    {% if entry.asset %}
+    <li class="playlist-row {% if not entry.asset.is_enabled %}playlist-row--disabled{% endif %}"
+        data-item-id="{{ entry.item.id }}" data-kind="asset">
+      <div class="playlist-row__line">
+        <button type="button" class="drag-handle" data-drag-handle
+                title="Drag to move. Arrow keys reorder."
+                aria-label="Move {{ entry.asset.name|default:'asset' }}: drag, or press the up or down arrow">
+          <i class="ti ti-grip-vertical"></i>
+        </button>
+        <input type="checkbox" class="app-check-input playlist-check" data-select-item="{{ entry.item.id }}"
+               aria-label="Select {{ entry.asset.name|default:'asset' }}">
+        {% if entry.asset.mimetype == 'image' %}
+        <img class="playlist-items__thumb" loading="lazy" alt=""
+             src="{% url 'anthias_app:assets_preview' asset_id=entry.asset.asset_id %}">
+        {% else %}
+        <span class="playlist-items__thumb playlist-items__thumb--icon">
+          {% if entry.asset.mimetype == 'video' %}<i class="ti ti-video"></i>
+          {% elif entry.asset.mimetype == 'streaming' %}<i class="ti ti-broadcast"></i>
+          {% else %}<i class="ti ti-world"></i>{% endif %}
+        </span>
         {% endif %}
-        {% endfor %}
-      </select>
-      <button type="submit" class="app-btn app-btn-light app-btn-pill">
-        <i class="ti ti-list-details"></i> Nest
-      </button>
-    </form>
-    {% endif %}
-  </div>
-
-  <div x-show="open" x-cloak>
-    {% if node.entries %}
-    <table class="asset-table playlist-items">
-      <tbody data-order-url="{% url 'anthias_app:playlist_order' node.playlist.playlist_id %}">
-        {% for entry in node.entries %}
-        <tr data-item-id="{{ entry.item.id }}"
-            class="{% if entry.asset and not entry.asset.is_enabled %}playlist-items__row--disabled{% endif %}">
-          <td class="playlist-items__grip">
-            <i class="ti ti-grip-vertical drag-handle" title="Drag to reorder"></i>
-          </td>
-          <td class="playlist-items__thumb-cell">
-            {% if entry.asset and entry.asset.mimetype == 'image' %}
-            <img class="playlist-items__thumb" loading="lazy" alt=""
-                 src="{% url 'anthias_app:assets_preview' asset_id=entry.asset.asset_id %}">
-            {% else %}
-            <span class="playlist-items__thumb playlist-items__thumb--icon">
-              {% if entry.asset %}
-                {% if entry.asset.mimetype == 'video' %}<i class="ti ti-video"></i>
-                {% elif entry.asset.mimetype == 'streaming' %}<i class="ti ti-broadcast"></i>
-                {% else %}<i class="ti ti-world"></i>{% endif %}
-              {% else %}<i class="ti ti-list-details"></i>{% endif %}
-            </span>
-            {% endif %}
-          </td>
-          <td>
-            {% if entry.asset %}
-            {{ entry.asset.name }}
-            {% if not entry.asset.is_enabled %}
-            <span class="schedule-chip schedule-chip--disabled">Disabled</span>
-            {% endif %}
-            {% with address=entry.asset|asset_address %}{% if address %}
-            <span class="playlist-items__address" title="{{ address }}">{{ address }}</span>
-            {% endif %}{% endwith %}
-            {% else %}
-            <strong>{{ entry.child.playlist.name }}</strong>
-            <span class="schedule-chip schedule-chip--all">Playlist · {{ entry.child.entries|length }} item{{ entry.child.entries|length|pluralize }}</span>
-            {% endif %}
-          </td>
-          <td class="playlist-items__duration">
-            {% if entry.asset %}{{ entry.asset.duration|humanize_duration }}
-            {% else %}{{ entry.child.total_seconds|humanize_duration }}{% endif %}
-          </td>
-          <td class="text-right playlist-items__actions">
-            {% if entry.asset %}
-            {% comment %} The preview and edit dialogs live on the
-               Schedule page; ?preview= / ?edit= open them there for
-               this asset (home.ts). {% endcomment %}
-            <a class="app-btn app-btn-icon"
-               href="{% url 'anthias_app:home' %}?preview={{ entry.asset.asset_id }}"
-               title="Preview"
-               aria-label="Preview {{ entry.asset.name|default:'asset' }}">
-              <i class="ti ti-eye"></i>
-            </a>
-            <a class="app-btn app-btn-icon"
-               href="{% url 'anthias_app:home' %}?edit={{ entry.asset.asset_id }}"
-               title="Edit name, address and timing"
-               aria-label="Edit {{ entry.asset.name|default:'asset' }}">
-              <i class="ti ti-pencil"></i>
-            </a>
-            {% endif %}
-            <form method="post" class="inline m-0"
-                  action="{% url 'anthias_app:playlist_move_item' node.playlist.playlist_id entry.item.id %}"
-                  hx-post="{% url 'anthias_app:playlist_move_item' node.playlist.playlist_id entry.item.id %}"
-                  hx-target="#playlist-tree" hx-swap="outerHTML">
-              {% csrf_token %}
-              <input type="hidden" name="direction" value="up">
-              <button type="submit" class="app-btn app-btn-icon"
-                      title="Move up" {% if forloop.first %}disabled{% endif %}>
-                <i class="ti ti-chevron-up"></i>
-              </button>
-            </form>
-            <form method="post" class="inline m-0"
-                  action="{% url 'anthias_app:playlist_move_item' node.playlist.playlist_id entry.item.id %}"
-                  hx-post="{% url 'anthias_app:playlist_move_item' node.playlist.playlist_id entry.item.id %}"
-                  hx-target="#playlist-tree" hx-swap="outerHTML">
-              {% csrf_token %}
-              <input type="hidden" name="direction" value="down">
-              <button type="submit" class="app-btn app-btn-icon"
-                      title="Move down" {% if forloop.last %}disabled{% endif %}>
-                <i class="ti ti-chevron-down"></i>
-              </button>
-            </form>
-            <form method="post" class="inline m-0"
-                  action="{% url 'anthias_app:playlist_remove_item' node.playlist.playlist_id entry.item.id %}"
-                  hx-post="{% url 'anthias_app:playlist_remove_item' node.playlist.playlist_id entry.item.id %}"
-                  hx-target="#playlist-tree" hx-swap="outerHTML"
-                  {% if entry.child %}hx-confirm="Un-nest “{{ entry.child.playlist.name }}”? It becomes a top-level playlist."{% endif %}>
-              {% csrf_token %}
-              <button type="submit" class="app-btn app-btn-icon" title="Remove from this playlist">
-                <i class="ti ti-x"></i>
-              </button>
-            </form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+        <span class="playlist-row__name">
+          <span class="playlist-row__title">{{ entry.asset.name }}</span>
+          {% if not entry.asset.is_enabled %}
+          <span class="schedule-chip schedule-chip--disabled">Disabled</span>
+          {% endif %}
+          {% with address=entry.asset|asset_address %}{% if address %}
+          <span class="playlist-items__address" title="{{ address }}">{{ address }}</span>
+          {% endif %}{% endwith %}
+        </span>
+        <span class="playlist-items__duration">{{ entry.asset.duration|humanize_duration }}</span>
+        <span class="playlist-items__actions">
+          {% comment %} The preview and edit dialogs live on the
+             Schedule page; ?preview= / ?edit= open them there for
+             this asset (home.ts). {% endcomment %}
+          <a class="app-btn app-btn-icon"
+             href="{% url 'anthias_app:home' %}?preview={{ entry.asset.asset_id }}"
+             title="Preview"
+             aria-label="Preview {{ entry.asset.name|default:'asset' }}">
+            <i class="ti ti-eye"></i>
+          </a>
+          <a class="app-btn app-btn-icon"
+             href="{% url 'anthias_app:home' %}?edit={{ entry.asset.asset_id }}"
+             title="Edit name, address and timing"
+             aria-label="Edit {{ entry.asset.name|default:'asset' }}">
+            <i class="ti ti-pencil"></i>
+          </a>
+          <form method="post" class="inline m-0"
+                action="{% url 'anthias_app:playlist_items_action' %}"
+                hx-post="{% url 'anthias_app:playlist_items_action' %}"
+                hx-target="#playlist-tree" hx-swap="outerHTML">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="duplicate">
+            <input type="hidden" name="item_ids" value="{{ entry.item.id }}">
+            <button type="submit" class="app-btn app-btn-icon" title="Duplicate (play it again right after)"
+                    aria-label="Duplicate {{ entry.asset.name|default:'asset' }}">
+              <i class="ti ti-copy-plus"></i>
+            </button>
+          </form>
+          <form method="post" class="inline m-0"
+                action="{% url 'anthias_app:playlist_remove_item' node.playlist.playlist_id entry.item.id %}"
+                hx-post="{% url 'anthias_app:playlist_remove_item' node.playlist.playlist_id entry.item.id %}"
+                hx-target="#playlist-tree" hx-swap="outerHTML">
+            {% csrf_token %}
+            <button type="submit" class="app-btn app-btn-icon"
+                    title="Remove from {% if node.playlist.is_default %}Home{% else %}this playlist{% endif %} (the file is kept)"
+                    aria-label="Remove {{ entry.asset.name|default:'asset' }}">
+              <i class="ti ti-x"></i>
+            </button>
+          </form>
+        </span>
+      </div>
+    </li>
     {% else %}
-    <p class="playlist-card__hint px-4 pb-4 m-0">
-      Empty playlist — use <strong>Add</strong> to put assets in it.
-    </p>
+    <li class="playlist-row playlist-row--playlist"
+        data-item-id="{{ entry.item.id }}" data-kind="playlist">
+      {% include "_playlist_card.html" with node=entry.child item=entry.item %}
+    </li>
     {% endif %}
-  </div>
-
-  {% comment %} Nested playlist cards stay OUTSIDE the x-show region:
-     every playlist lives inside Default (the schedule), so hiding
-     children behind the parent's collapse would make a freshly loaded
-     page show nothing but "Default". Collapsed cards are one-line
-     headers, so the always-on listing stays compact. {% endcomment %}
-  {% for entry in node.entries %}
-    {% if entry.child %}
-      {% include "_playlist_card.html" with node=entry.child %}
-    {% endif %}
-  {% endfor %}
-</section>
+    {% empty %}
+    <li class="playlist-items__empty">
+      Nothing here yet. Drag items in, or use <strong>Add</strong>.
+    </li>
+    {% endfor %}
+  </ul>
+</div>
 {% endwith %}

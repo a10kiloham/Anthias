@@ -4035,20 +4035,66 @@ body.auth-body {
   }
 }
 
-// Playlist item rows: thumbnail + name + duration + actions.
-.playlist-items {
-  .playlist-items__grip {
-    width: 2rem;
+// Playlists outline. One playlist is a group: a header line and the
+// list of its rows. A nested playlist is a row holding another group,
+// indented under a guide line, so the tree reads top to bottom once.
+.playlist-root {
+  padding-bottom: calc(var(--spacing) * 2);
+}
+
+.playlist-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.4rem 0.5rem;
+  border-radius: var(--radius-sm);
+
+  .playlist-card__title {
+    flex: 1;
   }
 
-  .playlist-items__thumb-cell {
-    width: 3.5rem;
+  &.is-drop-into {
+    background: var(--color-accent-wash);
+    outline: 0.125rem solid var(--color-accent);
+  }
+}
+
+.playlist-group--home > .playlist-head {
+  padding-left: 0;
+
+  h2 {
+    font-size: 1.1875rem;
+  }
+}
+
+.playlist-group--disabled > .playlist-head h2 {
+  color: var(--surface-text-muted);
+}
+
+.playlist-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+
+  // Rows of a nested playlist step in under a guide line.
+  .playlist-row--playlist > .playlist-group > & {
+    margin-left: 1.15rem;
+    padding-left: 0.6rem;
+    border-left: 0.125rem solid var(--surface-border, rgba(128, 128, 128, 0.2));
+  }
+
+  .playlist-items__empty {
+    padding: 0.6rem 0.75rem;
+    font-size: 0.8125rem;
+    color: var(--surface-text-muted);
   }
 
   .playlist-items__thumb {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex: none;
     width: 3rem;
     height: 1.75rem;
     border-radius: var(--radius-sm);
@@ -4061,28 +4107,223 @@ body.auth-body {
   }
 
   .playlist-items__duration {
-    width: 6rem;
+    flex: none;
+    width: 5rem;
+    text-align: right;
     font-variant-numeric: tabular-nums;
     color: var(--surface-text-muted);
   }
 
   .playlist-items__actions {
-    width: 14rem;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
     white-space: nowrap;
   }
 
   .playlist-items__address {
     display: block;
-    max-width: 32rem;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 0.75rem;
     color: var(--surface-text-muted);
   }
+}
 
-  .playlist-items__row--disabled td {
-    opacity: 0.55;
+.playlist-row {
+  border-top: 1px solid var(--surface-border, rgba(128, 128, 128, 0.14));
+
+  &.is-selected > .playlist-row__line,
+  &.is-selected > .playlist-group > .playlist-head {
+    background: var(--color-accent-wash);
+  }
+
+  &.is-dragging {
+    opacity: 0.4;
+  }
+}
+
+.playlist-row__line {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: var(--radius-sm);
+
+  &:hover {
+    background: rgba(128, 128, 128, 0.06);
+  }
+}
+
+.playlist-row__name {
+  flex: 1;
+  min-width: 0;
+}
+
+.playlist-row__title {
+  overflow-wrap: anywhere;
+}
+
+.playlist-row--disabled .playlist-row__name,
+.playlist-row--disabled .playlist-items__thumb,
+.playlist-row--disabled .playlist-items__duration {
+  opacity: 0.55;
+}
+
+// Handle and checkbox: always there, on enabled and disabled rows.
+.playlist-head .drag-handle,
+.playlist-row__line .drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 1.5rem;
+  height: 1.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--surface-text-muted);
+  cursor: grab;
+  touch-action: none;
+
+  &:hover,
+  &:focus-visible {
+    color: inherit;
+    background: rgba(128, 128, 128, 0.14);
+  }
+}
+
+.playlist-check {
+  flex: none;
+  margin: 0;
+}
+
+body.is-playlist-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.playlist-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--z-modal);
+  max-width: 18rem;
+  padding: 0.3rem 0.7rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 999rem;
+  background: var(--color-accent);
+  color: #fff;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  pointer-events: none;
+
+  &.is-copy::before {
+    content: '+ ';
+  }
+}
+
+.playlist-drop-line {
+  position: fixed;
+  z-index: var(--z-modal);
+  height: 0.1875rem;
+  margin-top: -0.09375rem;
+  border-radius: 999rem;
+  background: var(--color-accent);
+  pointer-events: none;
+}
+
+// Bulk bar: appears with the first ticked row and stays in view.
+.playlist-bulk {
+  position: sticky;
+  bottom: 1rem;
+  z-index: var(--z-raised);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--surface-border, rgba(128, 128, 128, 0.25));
+  border-radius: var(--radius-md, 0.75rem);
+  background: var(--color-surface);
+  color: var(--color-fg);
+  box-shadow: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.25);
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+// A drag must be able to reach the rows the bar is floating over.
+body.is-playlist-dragging .playlist-bulk {
+  opacity: 0.25;
+  pointer-events: none;
+}
+
+.playlist-bulk__group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding-left: 0.75rem;
+  border-left: 1px solid var(--surface-border, rgba(128, 128, 128, 0.25));
+
+  select {
+    width: auto;
+    max-width: 14rem;
+  }
+}
+
+
+@media (max-width: 640px) {
+  .playlist-items .playlist-items__address,
+  .playlist-items .playlist-items__duration {
+    display: none;
+  }
+
+  // The name keeps a readable width; the row's buttons drop to a
+  // second line under it.
+  .playlist-row__line {
+    flex-wrap: wrap;
+  }
+
+  .playlist-row__name {
+    flex-basis: 9rem;
+  }
+
+  .playlist-items .playlist-items__thumb {
+    display: none;
+  }
+
+  .playlist-items .playlist-items__actions {
+    margin-left: auto;
+  }
+
+  // Icons only, so the bar stays one or two lines over the list.
+  .playlist-bulk {
+    bottom: 0.5rem;
+    gap: 0.4rem;
+    padding: 0.5rem;
+
+    .app-btn span {
+      display: none;
+    }
+
+    [data-bulk='all'] {
+      display: none;
+    }
+  }
+
+  .playlist-bulk__group {
+    padding-left: 0.4rem;
+
+    select {
+      max-width: 8.5rem;
+    }
   }
 }
 .management__join {

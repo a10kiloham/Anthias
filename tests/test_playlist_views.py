@@ -42,10 +42,12 @@ def _make_asset(asset_id: str) -> Asset:
 
 
 @pytest.mark.django_db
-def test_playlists_page_renders_with_default(client: Client) -> None:
+def test_playlists_page_shows_the_root_as_home(client: Client) -> None:
     response = client.get(reverse('anthias_app:playlists'))
     assert response.status_code == 200
-    assert b'Default' in response.content
+    html = response.content.decode()
+    assert '<h2>Home</h2>' in html
+    assert 'Default' not in html
 
 
 @pytest.mark.django_db
@@ -635,3 +637,229 @@ def test_playlist_schedule_lifecycle(client: Client) -> None:
     assert Asset.objects.filter(asset_id__in=['first', 'second']).count() == 2
     active, _ = evaluate_playlist()
     assert {'first', 'second'} <= {o.asset.asset_id for o in active}
+
+
+# ---------------------------------------------------------------------------
+# The outline (a nested playlist appears once, as a row of its parent)
+# and the items endpoint behind drag and drop and the bulk bar.
+
+
+def _items(client: Client, **data: Any) -> Any:
+    return _hx(client, reverse('anthias_app:playlist_items_action'), data)
+
+
+def _ids(playlist: Playlist) -> list[str]:
+    return [
+        item.asset_id or f'playlist:{item.child_playlist_id}'
+        for item in playlist.items.order_by('position', 'id')
+    ]
+
+
+def _item(playlist: Playlist, asset_id: str) -> PlaylistItem:
+    return playlist.items.get(asset_id=asset_id)
+
+
+@pytest.mark.django_db
+def test_nested_playlist_is_listed_once_in_its_place(client: Client) -> None:
+    _make_asset('first')
+    _make_asset('last')
+    inner = Playlist.objects.create(name='InnerList')
+    default = get_default_playlist()
+    PlaylistItem.objects.filter(asset_id='first').update(position=0)
+    PlaylistItem.objects.create(
+        playlist=default, child_playlist=inner, position=1
+    )
+    PlaylistItem.objects.filter(asset_id='last').update(position=2)
+
+    html = client.get(reverse('anthias_app:playlists')).content.decode()
+
+    title = 'class="playlist-row__title">'
+    assert html.count('InnerList</h2>') == 1
+    assert (
+        html.index(f'{title}first</span>')
+        < html.index('InnerList</h2>')
+        < html.index(f'{title}last</span>')
+    )
+
+
+@pytest.mark.django_db
+def test_disabled_rows_can_be_selected_and_dragged(client: Client) -> None:
+    asset = _make_asset('paused')
+    asset.is_enabled = False
+    asset.save()
+    item = _item(get_default_playlist(), 'paused')
+
+    html = client.get(reverse('anthias_app:playlists')).content.decode()
+
+    row = html[html.index(f'data-item-id="{item.id}"') :]
+    row = row[: row.index('</li>')]
+    assert 'data-drag-handle' in row
+    assert f'data-select-item="{item.id}"' in row
+    assert 'Disabled' in row
+
+
+@pytest.mark.django_db
+def test_move_puts_rows_before_a_row_of_another_playlist(
+    client: Client,
+) -> None:
+    for name in ('a', 'b', 'c', 'x', 'y'):
+        _make_asset(name)
+    default = get_default_playlist()
+    target = Playlist.objects.create(name='Target')
+    for position, name in enumerate(('x', 'y')):
+        PlaylistItem.objects.filter(asset_id=name).update(
+            playlist=target, position=position
+        )
+
+    response = _items(
+        client,
+        action='move',
+        item_ids=f'{_item(default, "c").id},{_item(default, "a").id}',
+        target_playlist_id=target.playlist_id,
+        before_item_id=str(_item(target, 'y').id),
+    )
+
+    assert response.status_code == 200
+    assert _ids(target) == ['x', 'c', 'a', 'y']
+    assert _ids(default) == ['b']
+
+
+@pytest.mark.django_db
+def test_move_inside_home_survives_the_next_asset_save(
+    client: Client,
+) -> None:
+    for name in ('a', 'b', 'c'):
+        _make_asset(name)
+    default = get_default_playlist()
+
+    _items(
+        client,
+        action='move',
+        item_ids=str(_item(default, 'c').id),
+        target_playlist_id=default.playlist_id,
+        before_item_id=str(_item(default, 'a').id),
+    )
+    assert _ids(default) == ['c', 'a', 'b']
+
+    # Any asset save re-sorts Home by play_order; the move has to have
+    # written that field too.
+    Asset.objects.get(asset_id='b').save()
+    assert _ids(default) == ['c', 'a', 'b']
+
+
+@pytest.mark.django_db
+def test_copy_adds_an_occurrence_and_keeps_the_original(
+    client: Client,
+) -> None:
+    _make_asset('a')
+    default = get_default_playlist()
+    target = Playlist.objects.create(name='Target')
+
+    _items(
+        client,
+        action='copy',
+        item_ids=str(_item(default, 'a').id),
+        target_playlist_id=target.playlist_id,
+    )
+
+    assert _ids(default) == ['a']
+    assert _ids(target) == ['a']
+    assert Asset.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_duplicate_repeats_each_row_right_after_itself(
+    client: Client,
+) -> None:
+    for name in ('a', 'b'):
+        _make_asset(name)
+    default = get_default_playlist()
+
+    _items(client, action='duplicate', item_ids=str(_item(default, 'a').id))
+
+    assert _ids(default) == ['a', 'a', 'b']
+
+
+@pytest.mark.django_db
+def test_playlist_row_moves_into_another_playlist(client: Client) -> None:
+    default = get_default_playlist()
+    outer = Playlist.objects.create(name='Outer')
+    inner = Playlist.objects.create(name='Inner')
+    PlaylistItem.objects.create(
+        playlist=default, child_playlist=outer, position=0
+    )
+    inner_item = PlaylistItem.objects.create(
+        playlist=default, child_playlist=inner, position=1
+    )
+
+    _items(
+        client,
+        action='move',
+        item_ids=str(inner_item.id),
+        target_playlist_id=outer.playlist_id,
+    )
+
+    assert _ids(outer) == [f'playlist:{inner.playlist_id}']
+    assert _ids(default) == [f'playlist:{outer.playlist_id}']
+
+
+@pytest.mark.django_db
+def test_playlist_row_cannot_move_into_itself_or_be_copied(
+    client: Client,
+) -> None:
+    default = get_default_playlist()
+    outer = Playlist.objects.create(name='Outer')
+    inner = Playlist.objects.create(name='Inner')
+    outer_item = PlaylistItem.objects.create(
+        playlist=default, child_playlist=outer, position=0
+    )
+    PlaylistItem.objects.create(
+        playlist=outer, child_playlist=inner, position=0
+    )
+
+    looped = _items(
+        client,
+        action='move',
+        item_ids=str(outer_item.id),
+        target_playlist_id=inner.playlist_id,
+    )
+    copied = _items(
+        client,
+        action='copy',
+        item_ids=str(outer_item.id),
+        target_playlist_id=default.playlist_id,
+    )
+
+    assert 'cannot go inside itself' in looped.headers['HX-Trigger']
+    assert 'not copied' in copied.headers['HX-Trigger']
+    assert _ids(default) == [f'playlist:{outer.playlist_id}']
+    assert _ids(inner) == []
+
+
+@pytest.mark.django_db
+def test_enable_disable_and_remove_act_on_the_selection(
+    client: Client,
+) -> None:
+    for name in ('a', 'b', 'c'):
+        _make_asset(name)
+    default = get_default_playlist()
+    picked = f'{_item(default, "a").id},{_item(default, "b").id}'
+
+    _items(client, action='disable', item_ids=picked)
+    assert [
+        Asset.objects.get(asset_id=n).is_enabled for n in ('a', 'b', 'c')
+    ] == [False, False, True]
+
+    _items(client, action='enable', item_ids=picked)
+    assert Asset.objects.filter(is_enabled=True).count() == 3
+
+    _items(client, action='remove', item_ids=picked)
+    assert _ids(default) == ['c']
+    assert Asset.objects.count() == 3
+
+
+@pytest.mark.django_db
+def test_items_action_without_a_selection_is_refused(client: Client) -> None:
+    response = _items(client, action='move', item_ids='')
+
+    assert 'Select at least one item' in response.headers['HX-Trigger']
