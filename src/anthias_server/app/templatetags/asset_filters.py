@@ -260,6 +260,20 @@ def asset_ids(assets: Any) -> str:
 
 
 @register.filter
+def json_attr(value: Any) -> str:
+    """Render plain data (lists / dicts of strings) as JSON for a
+    *double*-quoted Alpine attribute.
+
+    Same contract as ``asset_ids``: a plain ``str`` so template
+    autoescaping entity-encodes the JSON's own quotes, which the
+    browser decodes before Alpine evaluates the expression.
+    """
+    return json.dumps(
+        value if value is not None else [], separators=(',', ':')
+    )
+
+
+@register.filter
 def playback_status(asset: Any) -> dict[str, str]:
     """Return a structured status descriptor for an asset or playlist.
 

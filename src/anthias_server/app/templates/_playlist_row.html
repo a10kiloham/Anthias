@@ -2,16 +2,37 @@
 {% comment %} One playlist row in the home Schedule table. Expects
    `row` = {'kind': 'playlist', 'playlist': ..., 'item_count': N} from
    page_context.assets() and `is_active` like _asset_row.html.
-   data-item-ref (not data-asset-id) keeps playlist rows out of the
-   asset bulk-selection machinery while the drag handler picks either
-   attribute up for the mixed ordering POST.
+   data-item-ref (not data-asset-id) is what the drag handler posts for
+   a playlist in the mixed ordering.
+
+   The chevron expands the playlist in place: its content follows as
+   indented rows (printed by _asset_table.html). A playlist that is
+   itself nested arrives with `nest` = {depth, ancestors, dimmed} and
+   is indented and hidden the same way an asset row is.
 {% endcomment %}
-<tr data-item-ref="playlist:{{ row.playlist.playlist_id }}" class="{% if row.playlist.playlist_id in now_playing_playlist_ids %}is-playing{% endif %}">
-  <td class="asset-select-col" data-label="Select" data-no-label></td>
-  <td data-label="Name">
-    <div class="asset-cell-name">
-      {% if is_active %}<i class="ti ti-grip-vertical drag-handle" title="Drag to reorder"></i>{% endif %}
-      <span class="asset-cell-name__icon"><i class="ti ti-list-details"></i></span>
+{% with pid=row.playlist.playlist_id %}
+<tr data-item-ref="playlist:{{ pid }}" class="playlist-row{% if pid in now_playing_playlist_ids %} is-playing{% endif %}{% if nest %} is-nested{% if nest.dimmed %} is-dimmed{% endif %}{% endif %}"{% if nest %} data-nested="true" x-show="allExpanded({{ nest.ancestors|json_attr }})" x-cloak{% endif %} :class="isPlaylistSelected('{{ pid }}') && 'is-selected'">
+  <td class="asset-select-col" data-label="Select" data-no-label>
+    <label class="asset-select" title="Select this playlist and everything in it">
+      <input type="checkbox" class="app-check-input js-row-select"
+        :checked="isPlaylistSelected('{{ pid }}')"
+        @change="togglePlaylistSelect('{{ pid }}')"
+        aria-label="Select playlist {{ row.playlist.name|escape }} and its contents">
+    </label>
+  </td>
+  <td data-label="Name" data-no-label>
+    <div class="asset-cell-name"{% if nest %} style="--nest-depth: {{ nest.depth }}"{% endif %}>
+      {% if nest %}<i class="ti ti-corner-down-right asset-cell-name__branch" aria-hidden="true"></i>
+      {% elif is_active %}<i class="ti ti-grip-vertical drag-handle" title="Drag to reorder"></i>{% endif %}
+      <button type="button" class="playlist-row__toggle"
+              @click="toggleExpand('{{ pid }}')"
+              :aria-expanded="isExpanded('{{ pid }}') ? 'true' : 'false'"
+              :title="isExpanded('{{ pid }}') ? 'Hide what is in this playlist' : 'Show what is in this playlist'"
+              {% if not row.item_count %}disabled{% endif %}>
+        <i class="ti ti-chevron-right playlist-row__caret" :class="isExpanded('{{ pid }}') && 'is-open'" aria-hidden="true"></i>
+        <span class="sr-only">Expand {{ row.playlist.name }}</span>
+      </button>
+      <span class="asset-thumb asset-thumb--playlist"><i class="ti ti-playlist" aria-hidden="true"></i></span>
       <span class="asset-cell-name__title">
         <span class="asset-cell-name__primary" title="{{ row.playlist.name }}">{{ row.playlist.name }}</span>
         <span class="schedule-chips">
@@ -41,7 +62,12 @@
   <td data-label="Duration">—</td>
   <td data-label="Loops">—</td>
   <td data-label="Enabled">
-    <form method="post" action="{% url 'anthias_app:playlists_toggle' row.playlist.playlist_id %}" class="m-0">
+    {% comment %} hx-post keeps the flip instant (no full-page
+       reload); return=schedule makes the shared playlist endpoint
+       answer with the asset-table partial. {% endcomment %}
+    <form method="post" action="{% url 'anthias_app:playlists_toggle' row.playlist.playlist_id %}"
+          hx-post="{% url 'anthias_app:playlists_toggle' row.playlist.playlist_id %}"
+          hx-target="#asset-table" hx-swap="outerHTML" class="m-0">
       {% csrf_token %}
       <input type="hidden" name="return" value="schedule">
       <div class="app-check app-switch activity-toggle m-0">
@@ -80,3 +106,4 @@
     </div>
   </td>
 </tr>
+{% endwith %}

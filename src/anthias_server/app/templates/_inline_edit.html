@@ -1,0 +1,49 @@
+{% comment %} Click-to-edit a single value in place.
+
+   Parameters (via include ... with):
+     url      — endpoint to POST the field to (assets_inline_update or
+                playlist_item_update)
+     field    — the POST field name (name / duration / loops)
+     value    — the raw value the input starts from
+     display  — what the resting state shows (defaults to value)
+     kind     — input type: 'text' (default) or 'number'
+     min/max  — number bounds; max also snaps the input back live (the
+                video 1× rule: the server clamps again regardless)
+     label    — accessible label for the input
+     title    — hover hint for the resting value (default 'Click to edit')
+     target   — hx-target ('#asset-table' default, '#playlist-tree' on
+                the playlists page)
+     schedule — truthy on the home table: posts return=schedule so the
+                endpoint answers with the asset-table partial
+
+   Resting state is a button showing the value (with a pencil that
+   fades in on hover); clicking it swaps in an input. Enter or leaving
+   the field saves; Escape cancels. The table polls are gated on
+   focus, so a swap can't eat a half-typed value.
+{% endcomment %}
+<form class="inline-edit" method="post" action="{{ url }}"
+      hx-post="{{ url }}" hx-target="{{ target|default:'#asset-table' }}" hx-swap="outerHTML"
+      x-data="{ editing: false }"
+      @submit="editing = false">
+  {% csrf_token %}
+  {% if schedule %}<input type="hidden" name="return" value="schedule">{% endif %}
+  <button type="button" class="inline-edit__value" x-show="!editing"
+          @click="editing = true; $nextTick(() => { $refs.input.focus(); $refs.input.select() })"
+          title="{{ title|default:'Click to edit' }}"
+          aria-label="{{ label }} — click to edit">
+    <span>{{ display|default:value }}{{ suffix|default:'' }}</span>
+    <i class="ti ti-pencil inline-edit__hint" aria-hidden="true"></i>
+  </button>
+  <input x-ref="input" x-show="editing" x-cloak
+         class="app-input inline-edit__input"
+         type="{{ kind|default:'text' }}" name="{{ field }}"
+         value="{{ value }}"
+         {% if kind == 'number' %}inputmode="numeric" step="1"{% endif %}
+         {% if min != None %}min="{{ min }}"{% endif %}
+         {% if max %}max="{{ max }}"
+         @input="if (Number($event.target.value) > {{ max }}) $event.target.value = {{ max }}"{% endif %}
+         @keydown.escape.prevent="editing = false; $event.target.value = $event.target.getAttribute('value')"
+         @keydown.enter.prevent="$event.target.form.requestSubmit()"
+         @blur="if (editing) { $event.target.form.requestSubmit() }"
+         aria-label="{{ label }}">
+</form>

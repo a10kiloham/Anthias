@@ -667,3 +667,37 @@ def test_shuffle_refresh_picks_up_field_edits_when_membership_unchanged(
     assert [x['asset_id'] for x in scheduler.assets] == original_order
     refreshed = next(x for x in scheduler.assets if x['asset_id'] == 'b')
     assert refreshed['duration'] == 999
+
+
+@pytest.mark.django_db
+def test_peek_next_asset_matches_without_advancing(
+    restore_shuffle_setting: None,
+) -> None:
+    """peek_next_asset names exactly what get_next_asset will return,
+    and never advances the rotation itself — it backs the dashboard's
+    "Next:" legend, which must not eat slots."""
+    _create_assets([ASSET_X, ASSET_Y])
+    scheduler = Scheduler()
+
+    first_peek = scheduler.peek_next_asset()
+    assert first_peek is not None
+    first = scheduler.get_next_asset()
+    assert first is not None
+    assert first_peek['asset_id'] == first['asset_id']
+
+    second_peek = scheduler.peek_next_asset()
+    assert second_peek is not None
+    assert second_peek['asset_id'] != first['asset_id']
+    second = scheduler.get_next_asset()
+    assert second is not None
+    assert second_peek['asset_id'] == second['asset_id']
+
+    # Repeated peeks are idempotent.
+    assert scheduler.peek_next_asset() == scheduler.peek_next_asset()
+
+
+@pytest.mark.django_db
+def test_peek_next_asset_empty_playlist_is_none(
+    restore_shuffle_setting: None,
+) -> None:
+    assert Scheduler().peek_next_asset() is None

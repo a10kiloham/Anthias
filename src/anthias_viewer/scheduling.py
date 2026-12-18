@@ -56,6 +56,21 @@ def _occurrence_to_dict(occurrence: Occurrence) -> dict[str, Any]:
     result = _asset_to_dict(occurrence.asset)
     result['occurrence_id'] = occurrence.occurrence_id
     result['no_repeat_playlist_ids'] = occurrence.no_repeat_playlist_ids
+    # Per-slot duration/loops overrides (null = inherit). ``metadata``
+    # is copied first: the dict comes straight off the shared Asset row,
+    # and two occurrences of one asset must not cross-contaminate.
+    metadata = dict(result.get('metadata') or {})
+    if occurrence.loops is not None:
+        metadata['loops'] = occurrence.loops
+    result['metadata'] = metadata
+    if occurrence.duration is not None:
+        result['duration'] = occurrence.duration
+    # The 1× rule, enforced at the last gate before playback: a video
+    # never holds the screen longer than its own length, whatever a
+    # hand-edited row or an old API write stored.
+    result['duration'] = occurrence.asset.clamp_duration_for(
+        result.get('duration')
+    )
     return result
 
 
@@ -211,6 +226,32 @@ class Scheduler:
         self._mark_played(current_asset)
         self.current_asset_id = current_asset.get('asset_id')
         return current_asset
+
+    def peek_next_asset(self) -> dict[str, Any] | None:
+        """What ``get_next_asset`` would return, without advancing.
+
+        Best-effort for the dashboard's "Next:" legend. Called from
+        the Redis subscriber thread, so it only *reads* — no playlist
+        refresh, no index mutation, no played-out bookkeeping. Honours
+        an operator jump (``extra_asset``) and skips played-out
+        occurrences; a reshuffle or deadline refresh landing between
+        this peek and the real call can still change the answer, and
+        the legend simply repaints on the next poll.
+        """
+        if self.extra_asset is not None:
+            asset = get_specific_asset(self.extra_asset)
+            if asset and not asset['is_processing']:
+                return asset
+        assets = self.assets
+        if not assets:
+            return None
+        count = len(assets)
+        start = (self.index - 2) % count if self.reverse else self.index
+        for step in range(count):
+            candidate = assets[(start + step) % count]
+            if not self._occurrence_played_out(candidate):
+                return candidate
+        return None
 
     def refresh_playlist(self) -> None:
         logger.debug('refresh_playlist')

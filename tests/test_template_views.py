@@ -266,7 +266,7 @@ def test_now_playing_banner_and_row_highlight(
     assert 'is-playing' in body
     assert (asset.name or '') in body
     sent = publisher.return_value.send_to_viewer.call_args[0][0]
-    assert sent.startswith('current_asset_id&')
+    assert sent.startswith('playback_state&')
 
 
 @pytest.mark.django_db
@@ -300,7 +300,7 @@ def test_now_playing_highlights_containing_playlists(
         ),
         mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
     ):
-        now_playing, playlist_ids = page_context._now_playing()
+        now_playing, playlist_ids, _up_next = page_context._now_playing()
     assert now_playing is not None
     assert now_playing.asset_id == asset.asset_id
     assert inner.playlist_id in playlist_ids
@@ -324,8 +324,8 @@ def test_now_playing_timeout_mutes_further_queries(
         ),
         mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
     ):
-        assert page_context._now_playing() == (None, set())
-        assert page_context._now_playing() == (None, set())
+        assert page_context._now_playing() == (None, set(), '')
+        assert page_context._now_playing() == (None, set(), '')
     assert collector.recv_json.call_count == 1
     page_context._now_playing_muted_until = 0.0
 
@@ -6080,7 +6080,7 @@ def test_edit_never_moves_an_uploaded_file(client: Client) -> None:
 
 def _snapshot(client: Client, asset: Any, run: Any) -> Any:
     with mock.patch(
-        'anthias_server.app.views.subprocess.run', side_effect=run
+        'anthias_server.lib.thumbnails.subprocess.run', side_effect=run
     ) as patched:
         response = client.get(
             reverse('anthias_app:assets_snapshot', args=[asset.asset_id])
@@ -6148,3 +6148,66 @@ def test_stream_preview_uses_stills_and_playlist_rows_link_to_it(
     assert '/snapshot/?t=${tick}' in home
     playlists = client.get(reverse('anthias_app:playlists')).content.decode()
     assert f'?preview={asset.asset_id}' in playlists
+
+
+# --- Row thumbnails, inline editors, Next legend -----------------------
+
+
+@pytest.mark.django_db
+def test_row_shows_thumbnail_once_generated(
+    client: Client, asset: Asset
+) -> None:
+    """Before generation the row shows the type icon; after, the img
+    keyed on metadata.thumb_at (also the cache-buster)."""
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    assert f'/assets/{asset.asset_id}/thumbnail/' not in body
+
+    asset.metadata = {**(asset.metadata or {}), 'thumb_at': 1734500000}
+    asset.save()
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    assert f'/assets/{asset.asset_id}/thumbnail/?v=1734500000' in body
+
+
+@pytest.mark.django_db
+def test_rows_carry_inline_editors(client: Client, asset: Asset) -> None:
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    assert f'/assets/{asset.asset_id}/inline/' in body
+    assert 'name="duration"' in body
+    assert 'name="loops"' in body
+
+
+@pytest.mark.django_db
+def test_up_next_legend_oob_on_htmx_only(
+    client: Client, asset: Asset, now_playing_reply: Any
+) -> None:
+    """The legend element appears once in the full page (no oob
+    attribute) and once more as an hx-swap-oob rider in every htmx
+    table response, carrying the viewer's next asset name."""
+    collector = now_playing_reply(
+        {
+            'current_asset_id': asset.asset_id,
+            'next_asset_id': asset.asset_id,
+            'next_asset_name': 'Big Buck Bunny',
+        }
+    )
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        page = client.get(reverse('anthias_app:home')).content.decode()
+        partial = client.get(
+            reverse('anthias_app:assets_table'), headers={'HX-Request': 'true'}
+        ).content.decode()
+    assert page.count('id="up-next-legend"') == 1
+    assert 'hx-swap-oob' not in page.split('id="up-next-legend"')[1][:60]
+    assert 'hx-swap-oob="true"' in partial
+    assert 'Big Buck Bunny' in partial
+
+
+@pytest.mark.django_db
+def test_home_poll_is_gated_on_idle(client: Client) -> None:
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    assert 'every 5s [window.homeTableIdle()]' in body

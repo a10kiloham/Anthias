@@ -19,7 +19,7 @@ from signal import (
     pidfd_send_signal,
     signal,
 )
-from threading import Lock
+from threading import Lock, Thread
 from time import monotonic, sleep, time
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -867,6 +867,40 @@ def send_current_asset_id_to_server(correlation_id: str | None) -> None:
     )
 
 
+def send_playback_state_to_server(correlation_id: str | None) -> None:
+    """Answer a ``playback_state`` request: current asset plus what the
+    Scheduler would play next, so the dashboard can label the Next
+    button. Same lifecycle guards as ``send_current_asset_id_to_server``
+    (this runs on the subscriber thread, so it only reads)."""
+    if not correlation_id:
+        logger.warning(
+            'playback_state command received without a correlation ID; '
+            'dropping reply.'
+        )
+        return
+
+    if scheduler is None:
+        reply_sender.send(
+            correlation_id,
+            {
+                'current_asset_id': None,
+                'next_asset_id': None,
+                'next_asset_name': None,
+            },
+        )
+        return
+
+    next_asset = scheduler.peek_next_asset() or {}
+    reply_sender.send(
+        correlation_id,
+        {
+            'current_asset_id': scheduler.current_asset_id,
+            'next_asset_id': next_asset.get('asset_id'),
+            'next_asset_name': next_asset.get('name'),
+        },
+    )
+
+
 def _reply_cec_status(correlation_id: str | None) -> None:
     """Answer a ``display_power_status`` request.
 
@@ -975,6 +1009,7 @@ commands = {
     'unblank': lambda _: unblank_display(),
     'unknown': lambda _: command_not_found(),
     'current_asset_id': lambda corr: send_current_asset_id_to_server(corr),
+    'playback_state': lambda corr: send_playback_state_to_server(corr),
     # HDMI-CEC. Handled here rather than in anthias-server because the
     # viewer is the only container with access to /dev/cec* on every
     # board and every deployment (privileged: true in all three compose
@@ -3568,6 +3603,37 @@ def _trigger_asset_recheck(asset_id: str | None) -> None:
         )
 
 
+def _request_thumbnail_refresh(asset_id: str | None) -> None:
+    """Tell the server a stream just started playing, so its row
+    thumbnail can be re-grabbed from the live feed.
+
+    Fire-and-forget on a daemon thread: the POST must never delay the
+    stream taking the screen. The endpoint debounces per asset, so a
+    short-slotted stream looping quickly costs the camera at most one
+    extra connection per debounce window.
+    """
+    if not asset_id:
+        return
+    token = internal_auth_token(settings)
+    if not token:
+        return
+
+    def _post() -> None:
+        try:
+            # NOSONAR (S5332): same in-stack plain-HTTP rationale as
+            # _trigger_asset_recheck above.
+            requests.post(
+                f'http://{LISTEN}:{PORT}/api/v2/assets/{asset_id}/thumbnail',  # NOSONAR
+                timeout=5,
+                allow_redirects=False,
+                headers={INTERNAL_AUTH_HEADER: token},
+            )
+        except requests.RequestException as e:
+            logger.debug('Thumbnail refresh for %s failed: %s', asset_id, e)
+
+    Thread(target=_post, name='thumbnail-refresh', daemon=True).start()
+
+
 def asset_loop(scheduler: Any) -> None:
     global _empty_playlist_logged, _unavailable_asset_logged
     # Anchor for the per-asset wait; see ``_seconds_until``. It must be
@@ -3719,6 +3785,10 @@ def asset_loop(scheduler: Any) -> None:
             # or ('streaming' in mime)`` — the truthy literal short-
             # circuits and the branch runs for every mimetype, making
             # the ``else: Unknown MimeType`` arm below unreachable.
+            if 'streaming' in mime:
+                # The stream is about to take the screen: have the
+                # server re-grab its row thumbnail from the live feed.
+                _request_thumbnail_refresh(asset.get('asset_id'))
             for loop_index in range(loops):
                 if loop_index:
                     # One line per replay so a log read can answer

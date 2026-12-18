@@ -15,7 +15,7 @@
    tab to the dropped file and the page is gone. See the
    "Page-wide drag and drop" block in home.ts.
 {% endcomment %}
-<div class="app-container" :class="{ 'has-bulk-selection': selectedIds.length }" x-data="homeApp()" @asset-saved.window="closeModal()" @bulk-done.window="onBulkDone($event)"
+<div class="app-container" :class="{ 'has-bulk-selection': selectionCount() }" x-data="homeApp()" @asset-saved.window="closeModal()" @bulk-done.window="onBulkDone($event)"
   @dragenter.window="onPageDragEnter($event)"
   @dragover.window="onPageDragOver($event)"
   @dragleave.window="onPageDragLeave($event)"
@@ -28,18 +28,25 @@
       </p>
     </div>
     <div class="page-header-bar__actions">
-      <form method="post" action="{% url 'anthias_app:assets_control' command='previous' %}" class="inline m-0">
+      {% comment %} hx-post: skipping repaints the banner and the
+         Next legend in place instead of reloading the page. {% endcomment %}
+      <form method="post" action="{% url 'anthias_app:assets_control' command='previous' %}"
+            hx-post="{% url 'anthias_app:assets_control' command='previous' %}"
+            hx-target="#asset-table" hx-swap="outerHTML" class="inline m-0">
         {% csrf_token %}
         <button type="submit" class="app-btn app-btn-light app-btn-pill" title="Skip to previous asset">
           <i class="ti ti-player-skip-back"></i><span class="hidden md:inline">Previous</span>
         </button>
       </form>
-      <form method="post" action="{% url 'anthias_app:assets_control' command='next' %}" class="inline m-0">
+      <form method="post" action="{% url 'anthias_app:assets_control' command='next' %}"
+            hx-post="{% url 'anthias_app:assets_control' command='next' %}"
+            hx-target="#asset-table" hx-swap="outerHTML" class="inline m-0">
         {% csrf_token %}
         <button type="submit" class="app-btn app-btn-light app-btn-pill" title="Skip to next asset">
           <i class="ti ti-player-skip-forward"></i><span class="hidden md:inline">Next</span>
         </button>
       </form>
+      {% include "_up_next_legend.html" %}
       <button type="button" id="add-asset-button" class="app-btn app-btn-primary app-btn-pill" @click="openAdd()">
         <i class="ti ti-plus"></i><span>Add Asset</span>
       </button>

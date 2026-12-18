@@ -727,6 +727,49 @@ class AssetRecheckViewV2(APIView):
         return Response(status=status.HTTP_202_ACCEPTED)
 
 
+class AssetThumbnailRefreshViewV2(APIView):
+    """Refresh an asset's row thumbnail, called from the viewer.
+
+    The viewer fires this when it starts playing a streaming asset, so
+    the persisted frame always shows the latest play session and keeps
+    standing in until the next one. Same trust model and shape as the
+    recheck endpoint above: internal-token gated, side-effect-only,
+    debounced here against a short-slotted stream looping quickly, 202
+    either way.
+    """
+
+    @extend_schema(
+        summary='Refresh asset thumbnail',
+        request=None,
+        responses={202: None, 403: None, 404: None},
+    )
+    def post(self, request: Request, asset_id: str) -> Response:
+        if not is_internal_request(request, settings):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+
+        if not Asset.objects.filter(asset_id=asset_id).exists():
+            return Response(status=status.HTTP_404_NOT_FOUND)
+
+        # Lazy import for the same circular-import reason as the
+        # recheck endpoint above.
+        from anthias_server.celery_tasks import (
+            ASSET_THUMBNAIL_QUEUE_DEBOUNCE_S,
+            asset_thumbnail_queue_key,
+            generate_asset_thumbnail,
+        )
+
+        if not r.set(
+            asset_thumbnail_queue_key(asset_id),
+            '1',
+            nx=True,
+            ex=ASSET_THUMBNAIL_QUEUE_DEBOUNCE_S,
+        ):
+            return Response(status=status.HTTP_202_ACCEPTED)
+
+        generate_asset_thumbnail.delay(asset_id)
+        return Response(status=status.HTTP_202_ACCEPTED)
+
+
 class BackupViewV2(BackupViewMixin):
     pass
 

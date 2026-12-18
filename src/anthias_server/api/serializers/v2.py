@@ -600,6 +600,15 @@ class UpdateAssetSerializerV2(UpdateAssetSerializer):
         return data
 
     def update(self, instance: Asset, validated_data: dict[str, Any]) -> Asset:
+        if 'duration' in validated_data:
+            # The 1× rule: a video never plays longer than its own
+            # probed length (Asset.clamp_duration_for) — the value is
+            # clamped, not rejected, mirroring the form paths. The
+            # field's own 0..DURATION_S_MAX validation is unchanged,
+            # and non-video assets pass through untouched.
+            validated_data['duration'] = instance.clamp_duration_for(
+                validated_data['duration']
+            )
         # Apply schedule fields before delegating: super().update() calls
         # instance.save() at the end, so this lands in a single write.
         for field in ('play_days', 'play_time_from', 'play_time_to'):
@@ -879,8 +888,13 @@ class PlaylistItemSerializerV2(ModelSerializer[PlaylistItem]):
             'position',
             'asset_id',
             'child_playlist_id',
+            # Per-slot playback overrides; null = inherit from the
+            # asset. Additive read-only surface — writes go through the
+            # playlist-item form endpoint.
+            'duration',
+            'loops',
         ]
-        read_only_fields: ClassVar = ['id', 'position']
+        read_only_fields: ClassVar = ['id', 'position', 'duration', 'loops']
 
 
 class PlaylistSerializerV2(ModelSerializer[Playlist]):

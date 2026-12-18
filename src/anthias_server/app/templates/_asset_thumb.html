@@ -1,0 +1,17 @@
+{% comment %} The small picture next to an asset's name: the generated
+   row thumbnail once one exists (metadata.thumb_at — also the
+   cache-buster, so a refreshed stream frame always shows), the type
+   icon until then. Webpages keep their icon by design. A broken image
+   (thumbnail swept, stale stamp) falls back to the icon underneath —
+   the icon is always rendered and the img simply covers it. {% endcomment %}
+<span class="asset-thumb asset-thumb--{{ asset.mimetype|default:'webpage' }}">
+  <i class="ti {% if asset.mimetype == 'image' %}ti-photo{% elif asset.mimetype == 'video' %}ti-video{% elif asset.mimetype == 'streaming' %}ti-broadcast{% else %}ti-world{% endif %}" aria-hidden="true"></i>
+  {% if asset.metadata.thumb_at %}
+  <img src="{% url 'anthias_app:assets_thumbnail' asset_id=asset.asset_id %}?v={{ asset.metadata.thumb_at }}"
+       loading="lazy" alt="" onerror="this.remove()">
+  {% endif %}
+  {% if asset.mimetype == 'video' or asset.mimetype == 'streaming' %}
+  <i class="ti {% if asset.mimetype == 'video' %}ti-player-play-filled{% else %}ti-broadcast{% endif %} asset-thumb__badge" aria-hidden="true"
+     title="{% if asset.mimetype == 'video' %}Video{% else %}Live stream{% endif %}"></i>
+  {% endif %}
+</span>

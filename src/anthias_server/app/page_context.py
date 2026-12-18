@@ -688,18 +688,19 @@ _NOW_PLAYING_RETRY_S = 15
 _now_playing_muted_until = 0.0
 
 
-def _now_playing() -> tuple[Any, set[str]]:
+def _now_playing() -> tuple[Any, set[str], str]:
     """Best-effort "what's on screen right now" for the Schedule page.
 
-    Asks the viewer over the existing ``current_asset_id`` Redis
-    request-reply wire (the one the v1 endpoint uses). Any failure —
-    viewer down, Redis down, malformed reply — degrades to "no
-    banner" rather than an error.
+    Asks the viewer over the ``playback_state`` Redis request-reply
+    wire (the ``current_asset_id`` wire plus what the Scheduler would
+    play next). Any failure — viewer down, Redis down, malformed
+    reply — degrades to "no banner" rather than an error.
 
-    Returns ``(asset, playlist_ids)`` where ``playlist_ids`` holds
-    every playlist whose subtree contains the asset, so the Schedule
-    table can highlight the playlist row the asset is playing
-    through, not just the asset's own row.
+    Returns ``(asset, playlist_ids, up_next_name)``: ``playlist_ids``
+    holds every playlist whose subtree contains the asset, so the
+    Schedule table can highlight the playlist row the asset is playing
+    through; ``up_next_name`` labels the header's Next button and is
+    ``''`` when unknown.
     """
     global _now_playing_muted_until
 
@@ -707,28 +708,31 @@ def _now_playing() -> tuple[Any, set[str]]:
     from anthias_server.settings import ReplyCollector, ViewerPublisher
 
     if time.monotonic() < _now_playing_muted_until:
-        return None, set()
+        return None, set(), ''
 
     try:
         correlation_id = uuid.uuid4().hex
         collector = ReplyCollector.get_instance()
         ViewerPublisher.get_instance().send_to_viewer(
-            f'current_asset_id&{correlation_id}'
+            f'playback_state&{correlation_id}'
         )
         reply = collector.recv_json(correlation_id, 1000)
     except Exception:
         _now_playing_muted_until = time.monotonic() + _NOW_PLAYING_RETRY_S
-        return None, set()
+        return None, set(), ''
 
-    asset_id = (
-        reply.get('current_asset_id') if isinstance(reply, dict) else None
-    )
+    if not isinstance(reply, dict):
+        return None, set(), ''
+    up_next = reply.get('next_asset_name')
+    up_next_name = up_next if isinstance(up_next, str) else ''
+
+    asset_id = reply.get('current_asset_id')
     if not isinstance(asset_id, str) or not asset_id:
-        return None, set()
+        return None, set(), up_next_name
 
     asset = Asset.objects.filter(asset_id=asset_id).first()
     if asset is None:
-        return None, set()
+        return None, set(), up_next_name
 
     playlist_ids: set[str] = set()
     frontier = set(
@@ -746,7 +750,7 @@ def _now_playing() -> tuple[Any, set[str]]:
             )
             - playlist_ids
         )
-    return asset, playlist_ids
+    return asset, playlist_ids, up_next_name
 
 
 def assets() -> dict[str, Any]:
@@ -771,35 +775,107 @@ def assets() -> dict[str, Any]:
     removed from the Default playlist but still exists (it plays via
     some named playlist) sorts after the scheduled rows.
     """
-    from django.db.models import Count
-
     from anthias_server.app.models import (
+        MAX_PLAYLIST_DEPTH,
         Asset,
+        Playlist,
         PlaylistItem,
         get_default_playlist,
     )
 
-    default_items = list(
-        get_default_playlist()
-        .items.select_related('child_playlist')
-        .order_by('position', 'id')
-    )
+    default = get_default_playlist()
+    all_playlists = {p.playlist_id: p for p in Playlist.objects.all()}
+    items_by_playlist: dict[str, list[PlaylistItem]] = {}
+    for item in PlaylistItem.objects.select_related('asset').order_by(
+        'position', 'id'
+    ):
+        items_by_playlist.setdefault(item.playlist_id, []).append(item)
+
+    # Every asset rendered as a nested row under some playlist, and
+    # each playlist's full subtree (the tick-a-playlist-ticks-its-
+    # contents map the bulk selection uses).
+    nested_asset_ids: set[str] = set()
+    scope_tree: dict[str, dict[str, list[str]]] = {}
+
+    def descend(
+        playlist: Any, depth: int, path: list[str], live: bool
+    ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+        """Flatten ``playlist``'s content into indented child rows.
+
+        Returns ``(rows, asset_ids, playlist_ids)`` for the whole
+        subtree. ``path`` is the chain of playlist ids a row sits
+        under (the row shows only while all of them are expanded);
+        ``live`` is False once any playlist on that chain is disabled,
+        which dims the rows beneath it.
+        """
+        rows: list[dict[str, Any]] = []
+        asset_ids: list[str] = []
+        playlist_ids: list[str] = []
+        here = [*path, playlist.playlist_id]
+        live = live and playlist.is_enabled
+        for item in items_by_playlist.get(playlist.playlist_id, []):
+            if item.asset is not None:
+                rows.append(
+                    {
+                        'kind': 'asset',
+                        'asset': item.asset,
+                        'item': item,
+                        'depth': depth,
+                        'ancestors': here,
+                        'dimmed': not live,
+                    }
+                )
+                asset_ids.append(item.asset.asset_id)
+            elif (
+                item.child_playlist_id in all_playlists
+                and item.child_playlist_id not in here
+                and depth < MAX_PLAYLIST_DEPTH
+            ):
+                child = all_playlists[item.child_playlist_id]
+                sub_rows, sub_assets, sub_playlists = descend(
+                    child, depth + 1, here, live
+                )
+                rows.append(
+                    {
+                        'kind': 'playlist',
+                        'playlist': child,
+                        'item_count': len(
+                            items_by_playlist.get(child.playlist_id, [])
+                        ),
+                        'depth': depth,
+                        'ancestors': here,
+                        'dimmed': not live,
+                    }
+                )
+                rows.extend(sub_rows)
+                asset_ids.extend(sub_assets)
+                playlist_ids.append(child.playlist_id)
+                playlist_ids.extend(sub_playlists)
+        nested_asset_ids.update(asset_ids)
+        scope_tree[playlist.playlist_id] = {
+            'assets': list(dict.fromkeys(asset_ids)),
+            'playlists': playlist_ids,
+        }
+        return rows, asset_ids, playlist_ids
+
     asset_position: dict[str, int] = {}
     playlist_rows: list[dict[str, Any]] = []
-    item_counts = dict(
-        PlaylistItem.objects.values_list('playlist_id').annotate(n=Count('id'))
-    )
-    for item in default_items:
+    for item in items_by_playlist.get(default.playlist_id, []):
         if item.asset_id is not None:
             asset_position.setdefault(str(item.asset_id), item.position)
-        elif item.child_playlist is not None:
+        elif item.child_playlist_id in all_playlists:
+            child = all_playlists[item.child_playlist_id]
+            children, _assets, _playlists = descend(child, 1, [], True)
             playlist_rows.append(
                 {
                     'kind': 'playlist',
-                    'playlist': item.child_playlist,
-                    'item_count': item_counts.get(
-                        item.child_playlist.playlist_id, 0
+                    'playlist': child,
+                    'item_count': len(
+                        items_by_playlist.get(child.playlist_id, [])
                     ),
+                    # Flat, already-indented descendant rows; the
+                    # template prints them straight after this row.
+                    'children': children,
                     'sort': (0, item.position),
                 }
             )
@@ -820,6 +896,15 @@ def assets() -> dict[str, Any]:
             ),
         }
 
+    def is_top_level(asset: Asset) -> bool:
+        # An asset that lives only inside a playlist shows under that
+        # playlist's row, not a second time as a loose row at the
+        # bottom of the table.
+        return (
+            asset.asset_id in asset_position
+            or asset.asset_id not in nested_asset_ids
+        )
+
     active: list[Asset] = []
     inactive: list[Asset] = []
     for asset in Asset.objects.all():
@@ -828,14 +913,26 @@ def assets() -> dict[str, Any]:
         else:
             inactive.append(asset)
 
-    active_rows = [asset_row(a) for a in active] + [
+    active_rows = [asset_row(a) for a in active if is_top_level(a)] + [
         row for row in playlist_rows if row['playlist'].is_enabled
     ]
-    inactive_rows = [asset_row(a) for a in inactive] + [
+    inactive_rows = [asset_row(a) for a in inactive if is_top_level(a)] + [
         row for row in playlist_rows if not row['playlist'].is_enabled
     ]
     active_rows.sort(key=lambda row: row['sort'])
     inactive_rows.sort(key=lambda row: row['sort'])
+
+    # Section select-all is by state, like the asset lists below: every
+    # disabled playlist on the page belongs to "Inactive" wherever it
+    # is nested, so "select all inactive, Enable" switches on
+    # everything that is currently off.
+    playlist_scope = {
+        'active': [pid for pid in scope_tree if all_playlists[pid].is_enabled],
+        'inactive': [
+            pid for pid in scope_tree if not all_playlists[pid].is_enabled
+        ],
+        'tree': scope_tree,
+    }
 
     from anthias_server.app.models import (
         IDLE_TIMEOUT_S_DEFAULT,
@@ -845,7 +942,7 @@ def assets() -> dict[str, Any]:
         REFRESH_INTERVAL_S_MAX,
     )
 
-    now_playing, now_playing_playlist_ids = _now_playing()
+    now_playing, now_playing_playlist_ids, up_next_name = _now_playing()
 
     return {
         'active_rows': active_rows,
@@ -855,10 +952,15 @@ def assets() -> dict[str, Any]:
         # the gray row highlight in the Schedule table.
         'now_playing': now_playing,
         'now_playing_playlist_ids': now_playing_playlist_ids,
-        # Asset-only lists still back the bulk-selection bookkeeping
-        # (syncVisibleIds) — playlist rows don't join bulk actions.
+        # What the viewer will play after a Next press — labels the
+        # header's Next button ("Next: <name>"); '' hides the legend.
+        'up_next_name': up_next_name,
+        # Every asset by state (nested ones included) backs the asset
+        # half of the bulk selection (syncVisibleIds); playlist_scope
+        # is the playlist half (syncPlaylistScope).
         'active_assets': active,
         'inactive_assets': inactive,
+        'playlist_scope': playlist_scope,
         # Render the auto-refresh input's ``max`` attribute from the
         # same constant the v2 serializer / form handler use, so the
         # client-side and server-side caps can't drift.
@@ -918,6 +1020,7 @@ def playlists() -> dict[str, Any]:
     a truncated tree instead of recursing without bound.
     """
     from anthias_server.app.models import (
+        LOOPS_MAX,
         MAX_PLAYLIST_DEPTH,
         Asset,
         Playlist,
@@ -998,6 +1101,9 @@ def playlists() -> dict[str, Any]:
         # Every playlist in tree order, for the bulk bar's "move to"
         # list. The root is shown as Home whatever its stored name.
         'playlist_options': [row for node in tree for row in options(node)],
+        # The inline loops editor's max attribute — same constant the
+        # serializer and clamp helpers use.
+        'loops_max': LOOPS_MAX,
         # Pickers: any asset can be added anywhere (occurrences are
         # M:N). Nestable playlists are the top-level Schedule rows —
         # Default's children (nesting MOVES them out of the Schedule

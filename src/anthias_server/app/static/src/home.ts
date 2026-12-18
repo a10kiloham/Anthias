@@ -31,6 +31,7 @@ declare global {
     appEdit: (asset: AppEditAsset) => AppEditData
     fallbackCopyToClipboard: (text: string) => boolean
     bulkSucceeded: (event: Event) => boolean
+    homeTableIdle: () => boolean
   }
 }
 
@@ -81,6 +82,64 @@ const DROP_BLOCKED_MESSAGE =
 
 type SectionKey = 'active' | 'inactive'
 
+// The playlist half of the bulk selection, republished by the table
+// partial after every swap. `active` / `inactive` list every playlist
+// on the page by state; `tree` maps each one to everything beneath it,
+// so ticking a playlist can tick its whole contents.
+interface PlaylistScope {
+  active: string[]
+  inactive: string[]
+  tree: Record<string, { assets: string[]; playlists: string[] }>
+}
+
+// Which playlist rows are expanded. Kept for the tab's lifetime so the
+// rows an operator opened are still open after a full page load.
+const EXPANDED_PLAYLISTS_KEY = 'anthias.schedule.expandedPlaylists'
+
+function loadExpandedPlaylists(): string[] {
+  try {
+    const raw = window.sessionStorage.getItem(EXPANDED_PLAYLISTS_KEY)
+    const parsed: unknown = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+function saveExpandedPlaylists(ids: string[]): void {
+  try {
+    window.sessionStorage.setItem(EXPANDED_PLAYLISTS_KEY, JSON.stringify(ids))
+  } catch {
+    // Storage disabled or full: the rows simply start collapsed.
+  }
+}
+
+// Gate for the table's background poll (the `[window.homeTableIdle()]`
+// condition on #asset-table's hx-trigger): a swap must never eat a
+// half-typed inline edit or close an open reorder menu. Checkboxes and
+// buttons keep focus after a click, so only typing surfaces block the
+// poll; event-driven refreshes (refresh-assets) are not gated.
+function homeTableIdle(): boolean {
+  const table = document.getElementById('asset-table')
+  if (!table) return true
+  const active = document.activeElement
+  if (
+    active instanceof HTMLInputElement &&
+    table.contains(active) &&
+    ['text', 'number', 'search'].includes(active.type)
+  ) {
+    return false
+  }
+  try {
+    if (table.querySelector('.reorder-menu:popover-open')) return false
+  } catch {
+    // Older engine without :popover-open — nothing to gate on.
+  }
+  return true
+}
+
 // One file of an upload batch. `file` is what uploadFiles() sends when
 // its turn comes; `status` drives the batch list in the Add modal.
 type UploadQueueStatus = 'queued' | 'uploading' | 'done' | 'skipped' | 'failed'
@@ -127,6 +186,9 @@ interface HomeAppData {
   // Bulk selection / actions (#3046)
   selectedIds: string[]
   visibleIds: Record<SectionKey, string[]>
+  selectedPlaylists: string[]
+  playlistScope: PlaylistScope
+  expandedPlaylists: string[]
   bulkEditOpen: boolean
   bulkDeleteOpen: boolean
   init(): void
@@ -157,6 +219,14 @@ interface HomeAppData {
   sectionSomeSelected(section: SectionKey): boolean
   toggleSection(section: SectionKey, checked: boolean): void
   clearSelection(): void
+  syncPlaylistScope(scope: PlaylistScope): void
+  isPlaylistSelected(id: string): boolean
+  togglePlaylistSelect(id: string): void
+  selectionCount(): number
+  selectionLabel(): string
+  isExpanded(id: string): boolean
+  allExpanded(ids: string[]): boolean
+  toggleExpand(id: string): void
   openBulkEdit(): void
   closeBulkEdit(): void
   onBulkDone(event: Event): void
@@ -385,6 +455,9 @@ function homeApp(): HomeAppData {
     pageDragDepth: 0,
     selectedIds: [],
     visibleIds: { active: [], inactive: [] },
+    selectedPlaylists: [],
+    playlistScope: { active: [], inactive: [], tree: {} },
+    expandedPlaylists: loadExpandedPlaylists(),
     bulkEditOpen: false,
     bulkDeleteOpen: false,
 
@@ -585,28 +658,116 @@ function homeApp(): HomeAppData {
     // re-evaluation.
     sectionAllSelected(section) {
       const ids = this.visibleIds[section]
-      if (!ids.length) return false
+      const playlists = this.playlistScope[section]
+      if (!ids.length && !playlists.length) return false
       const sel = new Set(this.selectedIds)
-      return ids.every((id) => sel.has(id))
+      const selPlaylists = new Set(this.selectedPlaylists)
+      return (
+        ids.every((id) => sel.has(id)) &&
+        playlists.every((id) => selPlaylists.has(id))
+      )
     },
     sectionSomeSelected(section) {
       const ids = this.visibleIds[section]
+      const playlists = this.playlistScope[section]
       const sel = new Set(this.selectedIds)
-      const n = ids.reduce((acc, id) => acc + (sel.has(id) ? 1 : 0), 0)
-      return n > 0 && n < ids.length
+      const selPlaylists = new Set(this.selectedPlaylists)
+      const n =
+        ids.reduce((acc, id) => acc + (sel.has(id) ? 1 : 0), 0) +
+        playlists.reduce((acc, id) => acc + (selPlaylists.has(id) ? 1 : 0), 0)
+      return n > 0 && n < ids.length + playlists.length
     },
+    // A section's select-all goes by state, playlists included: "select
+    // all inactive" picks up every disabled asset and every disabled
+    // playlist, wherever it is nested, so Enable switches on the lot.
     toggleSection(section, checked) {
       const ids = this.visibleIds[section]
+      const playlists = this.playlistScope[section]
       if (checked) {
-        const merged = new Set([...this.selectedIds, ...ids])
-        this.selectedIds = [...merged]
+        this.selectedIds = [...new Set([...this.selectedIds, ...ids])]
+        this.selectedPlaylists = [
+          ...new Set([...this.selectedPlaylists, ...playlists]),
+        ]
       } else {
         const drop = new Set(ids)
+        const dropPlaylists = new Set(playlists)
         this.selectedIds = this.selectedIds.filter((id) => !drop.has(id))
+        this.selectedPlaylists = this.selectedPlaylists.filter(
+          (id) => !dropPlaylists.has(id),
+        )
       }
     },
     clearSelection() {
       this.selectedIds = []
+      this.selectedPlaylists = []
+    },
+
+    // --- Playlists in the Schedule table --------------------------------
+    // Called from the table partial next to syncVisibleIds. Prunes
+    // selected / expanded playlists that are no longer on the page.
+    syncPlaylistScope(scope) {
+      this.playlistScope = scope
+      const known = (id: string) => id in scope.tree
+      this.selectedPlaylists = this.selectedPlaylists.filter(known)
+      const expanded = this.expandedPlaylists.filter(known)
+      if (expanded.length !== this.expandedPlaylists.length) {
+        this.expandedPlaylists = expanded
+        saveExpandedPlaylists(expanded)
+      }
+    },
+    isPlaylistSelected(id) {
+      return this.selectedPlaylists.includes(id)
+    },
+    // A playlist's checkbox stands for the playlist and everything in
+    // it: ticking selects its assets and nested playlists too, so a
+    // bulk Enable / Disable reaches the whole tree and the operator
+    // sees exactly which rows that is. Any one of them can then be
+    // unticked on its own.
+    togglePlaylistSelect(id) {
+      const inside = this.playlistScope.tree[id] || {
+        assets: [],
+        playlists: [],
+      }
+      const playlists = [id, ...inside.playlists]
+      if (this.selectedPlaylists.includes(id)) {
+        const dropPlaylists = new Set(playlists)
+        const dropAssets = new Set(inside.assets)
+        this.selectedPlaylists = this.selectedPlaylists.filter(
+          (x) => !dropPlaylists.has(x),
+        )
+        this.selectedIds = this.selectedIds.filter((x) => !dropAssets.has(x))
+      } else {
+        this.selectedPlaylists = [
+          ...new Set([...this.selectedPlaylists, ...playlists]),
+        ]
+        this.selectedIds = [...new Set([...this.selectedIds, ...inside.assets])]
+      }
+    },
+    selectionCount() {
+      return this.selectedIds.length + this.selectedPlaylists.length
+    },
+    selectionLabel() {
+      const parts: string[] = []
+      const assets = this.selectedIds.length
+      const playlists = this.selectedPlaylists.length
+      if (assets) parts.push(`${assets} ${assets === 1 ? 'asset' : 'assets'}`)
+      if (playlists) {
+        parts.push(`${playlists} ${playlists === 1 ? 'playlist' : 'playlists'}`)
+      }
+      return parts.join(', ')
+    },
+    isExpanded(id) {
+      return this.expandedPlaylists.includes(id)
+    },
+    // A nested row shows only while every playlist above it is open.
+    allExpanded(ids) {
+      return ids.every((id) => this.expandedPlaylists.includes(id))
+    },
+    toggleExpand(id) {
+      this.expandedPlaylists = this.expandedPlaylists.includes(id)
+        ? this.expandedPlaylists.filter((x) => x !== id)
+        : [...this.expandedPlaylists, id]
+      saveExpandedPlaylists(this.expandedPlaylists)
     },
     openBulkEdit() {
       this.bulkEditOpen = true
@@ -1165,11 +1326,46 @@ function refreshAssets(): void {
   (window as unknown as { htmx: HtmxLike }).htmx.trigger('body', 'refresh-assets')
 }
 
+function isNestedRow(row: Element | null): boolean {
+  return row instanceof HTMLElement && row.dataset.nested === 'true'
+}
+
+// The nested rows printed straight after a playlist row. They travel
+// with it when it moves, and nothing may land among them.
+function nestedRowsAfter(row: Element): Element[] {
+  const rows: Element[] = []
+  let next = row.nextElementSibling
+  while (next && isNestedRow(next)) {
+    rows.push(next)
+    next = next.nextElementSibling
+  }
+  return rows
+}
+
+function blockOf(row: Element): Element[] {
+  return [row, ...nestedRowsAfter(row)]
+}
+
+function prevTopLevel(row: Element): Element | null {
+  let el = row.previousElementSibling
+  while (el && isNestedRow(el)) el = el.previousElementSibling
+  return el
+}
+
+function nextTopLevel(row: Element): Element | null {
+  let el = row.nextElementSibling
+  while (el && isNestedRow(el)) el = el.nextElementSibling
+  return el
+}
+
 function postOrder(orderUrl: string, tbody: HTMLElement): Promise<void> {
   // Asset rows carry data-asset-id; playlist rows (interleaved in the
   // same tbody) carry data-item-ref="playlist:<id>". The server
   // understands the mixed sequence.
+  // Rows nested under a playlist (data-nested) are that playlist's
+  // content, not Schedule slots, so they stay out of the sequence.
   const ids = Array.from(tbody.children)
+    .filter((tr) => !isNestedRow(tr))
     .map(
       (tr) =>
         (tr as HTMLElement).dataset.assetId ||
@@ -1230,9 +1426,19 @@ function bindActiveRowsDrag(tbody: HTMLElement, orderUrl: string): void {
     const overRow = overEl?.closest('tr') as HTMLTableRowElement | null
     if (!overRow || overRow === dragRow) return
     if (overRow.parentElement !== tbody) return
+    // Only top-level rows are drop targets; hovering a playlist's
+    // nested rows (the dragged playlist's own included) moves nothing.
+    if (isNestedRow(overRow)) return
     const rect = overRow.getBoundingClientRect()
     const before = ev.clientY < rect.top + rect.height / 2
-    tbody.insertBefore(dragRow, before ? overRow : overRow.nextSibling)
+    // A playlist moves as a block with its nested rows, and a row
+    // dropped after a playlist lands after that playlist's block.
+    const block = blockOf(dragRow)
+    const overBlock = nestedRowsAfter(overRow)
+    const anchor = before
+      ? overRow
+      : ((overBlock[overBlock.length - 1] ?? overRow).nextSibling as ChildNode | null)
+    block.forEach((row) => tbody.insertBefore(row, anchor))
     moved = true
   }
 
@@ -1303,22 +1509,33 @@ type Move = 'top' | 'up' | 'down' | 'bottom'
 function announceReorder(row: HTMLTableRowElement, tbody: HTMLElement): void {
   const status = document.getElementById('reorder-status')
   if (!status) return
-  const position = Array.from(tbody.children).indexOf(row) + 1
+  // Positions count Schedule slots only — nested rows are a playlist's
+  // content, not slots.
+  const rows = Array.from(tbody.children).filter((tr) => !isNestedRow(tr))
+  const position = rows.indexOf(row) + 1
   const name = row.dataset.name || 'Asset'
-  status.textContent = `${name} moved to position ${position} of ${tbody.children.length}.`
+  status.textContent = `${name} moved to position ${position} of ${rows.length}.`
 }
 
-// Where `move` would put `row`, or null when it is already there.
+// Where `move` would put `row`, or undefined when it is already there.
+// Navigation is in top-level steps: a playlist and its expanded nested
+// rows are one block, and nothing may land inside another block.
 function moveTarget(row: HTMLTableRowElement, tbody: HTMLElement, move: Move): ChildNode | null | undefined {
   switch (move) {
     case 'top':
       return row === tbody.firstElementChild ? undefined : tbody.firstElementChild
     case 'up':
-      return row.previousElementSibling ?? undefined
-    case 'down':
-      return row.nextElementSibling ? row.nextElementSibling.nextSibling : undefined
-    case 'bottom':
-      return row === tbody.lastElementChild ? undefined : null
+      return prevTopLevel(row) ?? undefined
+    case 'down': {
+      const next = nextTopLevel(row)
+      if (!next) return undefined
+      const nextBlock = blockOf(next)
+      return nextBlock[nextBlock.length - 1].nextSibling
+    }
+    case 'bottom': {
+      const ownBlockEnd = blockOf(row)[blockOf(row).length - 1]
+      return ownBlockEnd === tbody.lastElementChild ? undefined : null
+    }
   }
 }
 
@@ -1353,8 +1570,9 @@ function bindActiveRowsKeyboard(tbody: HTMLElement, orderUrl: string): void {
   const moveRow = (row: HTMLTableRowElement, move: Move): void => {
     const before = moveTarget(row, tbody, move)
     if (before === undefined) return
-    if (before) before.before(row)
-    else tbody.append(row)
+    const block = blockOf(row)
+    if (before) block.forEach((r) => before.before(r))
+    else block.forEach((r) => tbody.append(r))
     row.querySelector<HTMLElement>('.drag-handle')?.focus()
     announceReorder(row, tbody)
 
@@ -1483,6 +1701,7 @@ function bulkSucceeded(event: Event): boolean {
 window.bulkSucceeded = bulkSucceeded
 
 window.homeApp = homeApp
+window.homeTableIdle = homeTableIdle
 window.appsTab = appsTab
 window.appEdit = appEdit
 

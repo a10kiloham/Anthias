@@ -582,18 +582,20 @@
 
           <section class="modal-section">
             <h3 class="modal-section__title">Playback</h3>
-            {% comment %} Video duration is owned by the ffprobe pipeline — the input
-               is disabled for videos so the probed value can't be clobbered (a
-               disabled input is omitted from the POST; the server defends too).
-               It still SHOWS the probed length: rendering 0 here made every
-               video look length-less in the edit modal.
+            {% comment %} A video's duration is editable but capped at 1× its
+               own probed length (metadata.duration_seconds): shorter cuts the
+               slot, longer snaps back to the file length server-side — Loops
+               is how a video repeats. The max attribute mirrors that cap
+               client-side when the length is known.
             {% endcomment %}
             <div class="app-form-grid">
               <div class="app-floating">
                 <input type="number" class="app-input" id="edit-duration" name="duration"
+                  min="0" step="1"
                   :value="editAsset.duration"
-                  :disabled="editAsset.mimetype === 'video'"
-                  :title="editAsset.mimetype === 'video' ? 'Measured from the video file — not editable' : null"
+                  :max="(editAsset.mimetype === 'video' && editAsset.metadata && editAsset.metadata.duration_seconds) || null"
+                  @change="if (editAsset.mimetype === 'video' && editAsset.metadata && editAsset.metadata.duration_seconds && Number($event.target.value) > editAsset.metadata.duration_seconds) $event.target.value = editAsset.metadata.duration_seconds"
+                  :title="editAsset.mimetype === 'video' ? 'Up to the video\'s own length — use Loops to repeat it' : null"
                   required>
                 <label for="edit-duration">Duration (seconds)</label>
               </div>

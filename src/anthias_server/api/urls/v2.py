@@ -10,6 +10,7 @@ from anthias_server.api.views.v2 import (
     AssetListViewV2,
     AssetRecheckViewV2,
     AssetsControlViewV2,
+    AssetThumbnailRefreshViewV2,
     AssetViewV2,
     BackupViewV2,
     DeviceSettingsViewV2,
@@ -111,6 +112,11 @@ def get_url_patterns() -> list[URLPattern | URLResolver]:
             'v2/assets/<str:asset_id>/recheck',
             AssetRecheckViewV2.as_view(),
             name='asset_recheck_v2',
+        ),
+        path(
+            'v2/assets/<str:asset_id>/thumbnail',
+            AssetThumbnailRefreshViewV2.as_view(),
+            name='asset_thumbnail_refresh_v2',
         ),
         path(
             'v2/device_settings',

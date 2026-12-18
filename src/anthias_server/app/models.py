@@ -616,6 +616,52 @@ class Asset(PlayWindowMixin):
             now = timezone.now()
         return self._matches_play_window(timezone.localtime(now))
 
+    def natural_duration_s(self) -> int | None:
+        """The video file's own length in seconds, when known.
+
+        Written by the upload probe as ``metadata['duration_seconds']``.
+        This is the 1× cap: a video's play duration can be set shorter
+        but never longer than the file itself — repetition is what
+        ``loops`` is for.
+        """
+        metadata = self.metadata if isinstance(self.metadata, dict) else {}
+        raw = metadata.get('duration_seconds')
+        if raw is None:
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value >= 1 else None
+
+    def max_duration_s(self) -> int:
+        """Upper bound for a duration write on this asset.
+
+        Videos are capped at 1× their natural length when it is known
+        (``duration_seconds``, stamped by the upload probe and
+        backfilled for older rows by the thumbnail sweep). Unknown
+        length — a remote video that was never probed — keeps the
+        global ceiling: capping at the *stored* duration instead would
+        ratchet, making any shortening irreversible. Everything else
+        gets the global ceiling.
+        """
+        if self.mimetype == 'video':
+            natural = self.natural_duration_s()
+            if natural is not None:
+                return natural
+        return DURATION_S_MAX
+
+    def clamp_duration_for(self, value: Any) -> int:
+        """Clamp a requested duration to this asset's allowed range.
+
+        Videos stay in ``[1, max_duration_s()]`` (0 would skip the
+        slot); anything else keeps ``clamp_duration``'s ``[0, max]``.
+        """
+        duration = min(clamp_duration(value), self.max_duration_s())
+        if self.mimetype == 'video':
+            return max(1, duration)
+        return duration
+
 
 class Playlist(PlayWindowMixin):
     """A named, orderable, schedulable container of playlist items.
@@ -708,6 +754,13 @@ class PlaylistItem(models.Model):
         null=True,
     )
     position = models.IntegerField(default=0)
+    # Per-occurrence playback overrides; null means "inherit from the
+    # asset". The same asset scheduled twice can hold the screen for a
+    # different time or loop count in each slot, while its name (which
+    # lives on Asset) stays shared — renaming it renames every use.
+    # Only meaningful on asset items; ignored on child-playlist items.
+    duration = models.BigIntegerField(blank=True, null=True)
+    loops = models.IntegerField(blank=True, null=True)
 
     class Meta:
         db_table = 'playlist_items'
@@ -727,6 +780,27 @@ class PlaylistItem(models.Model):
     def __str__(self) -> str:
         target = self.asset or self.child_playlist
         return f'{self.playlist_id}[{self.position}] -> {target}'
+
+    def effective_duration(self) -> int:
+        """This slot's play duration: the override when set, else the
+        asset's own — clamped either way (videos never exceed 1×)."""
+        if self.asset is None:
+            return 0
+        if self.duration is not None:
+            return self.asset.clamp_duration_for(self.duration)
+        return self.asset.clamp_duration_for(self.asset.duration)
+
+    def effective_loops(self) -> int:
+        """This slot's loop count: the override when set, else the
+        asset's ``metadata['loops']`` — clamped either way."""
+        if self.loops is not None:
+            return clamp_loops(self.loops)
+        metadata = (
+            self.asset.metadata
+            if self.asset is not None and isinstance(self.asset.metadata, dict)
+            else {}
+        )
+        return clamp_loops(metadata.get('loops', 1))
 
 
 def get_default_playlist() -> Playlist:

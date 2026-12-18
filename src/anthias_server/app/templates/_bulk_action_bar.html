@@ -8,7 +8,7 @@
 {% endcomment %}
 <div
   class="bulk-bar"
-  x-show="selectedIds.length"
+  x-show="selectionCount()"
   x-cloak
   x-transition.opacity
   role="region"
@@ -17,9 +17,7 @@
   <div class="bulk-bar__inner">
     <div class="bulk-bar__count">
       <i class="ti ti-checkbox"></i>
-      <span><strong x-text="selectedIds.length"></strong>
-        <span x-text="selectedIds.length === 1 ? 'asset' : 'assets'"></span>
-        selected</span>
+      <span><strong x-text="selectionLabel()"></strong> selected</span>
     </div>
 
     <div class="bulk-bar__actions">
@@ -35,6 +33,7 @@
         {% csrf_token %}
         <input type="hidden" name="action" value="enable">
         <input type="hidden" name="ids" :value="selectedIds.join(',')">
+        <input type="hidden" name="playlist_ids" :value="selectedPlaylists.join(',')">
         <button type="submit" class="app-btn app-btn-light app-btn-pill">
           <i class="ti ti-toggle-right"></i><span>Enable</span>
         </button>
@@ -52,16 +51,17 @@
         {% csrf_token %}
         <input type="hidden" name="action" value="disable">
         <input type="hidden" name="ids" :value="selectedIds.join(',')">
+        <input type="hidden" name="playlist_ids" :value="selectedPlaylists.join(',')">
         <button type="submit" class="app-btn app-btn-light app-btn-pill">
           <i class="ti ti-player-pause"></i><span>Disable</span>
         </button>
       </form>
 
-      <button type="button" class="app-btn app-btn-light app-btn-pill" @click="openBulkEdit()">
+      <button type="button" class="app-btn app-btn-light app-btn-pill" @click="openBulkEdit()" :disabled="!selectedIds.length">
         <i class="ti ti-pencil"></i><span>Edit</span>
       </button>
 
-      <button type="button" class="app-btn app-btn-danger app-btn-pill" @click="bulkDeleteOpen = true">
+      <button type="button" class="app-btn app-btn-danger app-btn-pill" @click="bulkDeleteOpen = true" :disabled="!selectedIds.length">
         <i class="ti ti-trash"></i><span>Delete</span>
       </button>
 
@@ -95,6 +95,7 @@
         <strong><span x-text="selectedIds.length"></span>
           <span x-text="selectedIds.length === 1 ? 'asset' : 'assets'"></span></strong>.
         This action cannot be undone.
+        <span x-show="selectedPlaylists.length">Selected playlists are kept.</span>
       </p>
     </div>
     <div class="modal-card__footer">

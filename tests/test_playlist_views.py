@@ -863,3 +863,163 @@ def test_items_action_without_a_selection_is_refused(client: Client) -> None:
     response = _items(client, action='move', item_ids='')
 
     assert 'Select at least one item' in response.headers['HX-Trigger']
+
+
+def _nested_schedule() -> tuple[Playlist, Playlist]:
+    """Default → Lunch (soup, Specials → fish) plus a loose 'logo'."""
+    from anthias_server.app.models import append_playlist_to_default
+
+    default = get_default_playlist()
+    lunch = Playlist.objects.create(name='Lunch')
+    specials = Playlist.objects.create(name='Specials')
+    append_playlist_to_default(lunch)
+    _make_asset('logo')
+    PlaylistItem.objects.create(
+        playlist=lunch, asset=_make_asset('soup'), position=0
+    )
+    PlaylistItem.objects.create(
+        playlist=lunch, child_playlist=specials, position=1
+    )
+    PlaylistItem.objects.create(
+        playlist=specials, asset=_make_asset('fish'), position=0
+    )
+    # A new asset lands in the Default playlist as well; take soup and
+    # fish back out so they play through Lunch only.
+    PlaylistItem.objects.filter(
+        playlist=default, asset_id__in=['soup', 'fish']
+    ).delete()
+    return lunch, specials
+
+
+@pytest.mark.django_db
+def test_schedule_nests_playlist_content_under_its_row() -> None:
+    from anthias_server.app.page_context import assets as assets_context
+
+    lunch, specials = _nested_schedule()
+    context = assets_context()
+
+    # Assets that live only inside a playlist are not repeated as
+    # loose top-level rows.
+    top_level = [
+        row['asset'].asset_id if row['kind'] == 'asset' else 'playlist'
+        for row in context['active_rows']
+    ]
+    assert sorted(top_level) == ['logo', 'playlist']
+
+    lunch_row = next(
+        row for row in context['active_rows'] if row['kind'] == 'playlist'
+    )
+    children = [
+        (
+            child['kind'],
+            (
+                child['asset'].asset_id
+                if child['kind'] == 'asset'
+                else child['playlist'].name
+            ),
+            child['depth'],
+            child['ancestors'],
+        )
+        for child in lunch_row['children']
+    ]
+    assert children == [
+        ('asset', 'soup', 1, [lunch.playlist_id]),
+        ('playlist', 'Specials', 1, [lunch.playlist_id]),
+        ('asset', 'fish', 2, [lunch.playlist_id, specials.playlist_id]),
+    ]
+
+    scope = context['playlist_scope']
+    assert scope['tree'][lunch.playlist_id] == {
+        'assets': ['soup', 'fish'],
+        'playlists': [specials.playlist_id],
+    }
+    assert set(scope['active']) == {lunch.playlist_id, specials.playlist_id}
+    assert scope['inactive'] == []
+
+
+@pytest.mark.django_db
+def test_schedule_dims_rows_under_a_disabled_playlist() -> None:
+    from anthias_server.app.page_context import assets as assets_context
+
+    lunch, _specials = _nested_schedule()
+    lunch.is_enabled = False
+    lunch.save()
+
+    context = assets_context()
+    lunch_row = next(
+        row for row in context['inactive_rows'] if row['kind'] == 'playlist'
+    )
+    assert all(child['dimmed'] for child in lunch_row['children'])
+    assert context['playlist_scope']['inactive'] == [lunch.playlist_id]
+
+
+@pytest.mark.django_db
+def test_schedule_table_renders_nested_rows(client: Client) -> None:
+    lunch, specials = _nested_schedule()
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+
+    assert f"toggleExpand('{lunch.playlist_id}')" in body
+    assert f"togglePlaylistSelect('{lunch.playlist_id}')" in body
+    # The deepest row waits on both playlists above it.
+    assert (
+        f'allExpanded([&quot;{lunch.playlist_id}&quot;,'
+        f'&quot;{specials.playlist_id}&quot;])'
+    ) in body
+    assert 'style="--nest-depth: 2"' in body
+    assert 'syncPlaylistScope({&quot;active&quot;' in body
+    assert body.count('data-nested="true"') == 3
+
+
+@pytest.mark.django_db
+def test_bulk_enable_reaches_a_playlist_and_its_children(
+    client: Client,
+) -> None:
+    """Select All then Enable on a switched-off playlist: the client
+    sends the playlist, its nested playlist and their assets, and all
+    of them come back on — not just the top-level row."""
+    lunch, specials = _nested_schedule()
+    Playlist.objects.filter(
+        playlist_id__in=[lunch.playlist_id, specials.playlist_id]
+    ).update(is_enabled=False)
+    Asset.objects.filter(asset_id__in=['soup', 'fish']).update(
+        is_enabled=False
+    )
+
+    response = _hx(
+        client,
+        reverse('anthias_app:assets_bulk_action'),
+        {
+            'action': 'enable',
+            'ids': 'soup,fish',
+            'playlist_ids': f'{lunch.playlist_id},{specials.playlist_id}',
+        },
+    )
+    assert response.status_code == 200
+    assert '2 assets and 2 playlists enabled' in response.headers['HX-Trigger']
+    assert Playlist.objects.filter(is_enabled=False).count() == 0
+    assert Asset.objects.filter(is_enabled=False).count() == 0
+
+
+@pytest.mark.django_db
+def test_bulk_disable_playlists_only_and_never_the_default(
+    client: Client,
+) -> None:
+    lunch, _specials = _nested_schedule()
+    default = get_default_playlist()
+
+    response = _hx(
+        client,
+        reverse('anthias_app:assets_bulk_action'),
+        {
+            'action': 'disable',
+            'ids': '',
+            'playlist_ids': f'{lunch.playlist_id},{default.playlist_id}',
+        },
+    )
+    assert response.status_code == 200
+    assert '1 playlist disabled' in response.headers['HX-Trigger']
+    lunch.refresh_from_db()
+    default.refresh_from_db()
+    assert lunch.is_enabled is False
+    assert default.is_enabled is True
+    assert Asset.objects.filter(is_enabled=False).count() == 0

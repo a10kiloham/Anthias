@@ -8,16 +8,21 @@
 <div
   id="asset-table"
   hx-get="{% url 'anthias_app:assets_table' %}"
-  hx-trigger="every 5s, refresh-assets from:body"
+  hx-trigger="every 5s [window.homeTableIdle()], refresh-assets from:body"
   hx-swap="outerHTML"
   data-order-url="{% url 'anthias_app:assets_order' %}"
   class="flex flex-col gap-4"
 >
+  {% comment %} Out-of-band update for the "Next: …" legend beside the
+     header's Next button — rides along on every htmx response (the 5 s
+     poll included) but never on the full-page render, where home.html
+     prints the real element. {% endcomment %}
+  {% if oob %}{% include "_up_next_legend.html" with oob=True %}{% endif %}
   {% comment %} Republish the on-screen asset ids to the homeApp Alpine
      scope after every swap (x-init re-fires when this element is
      re-inserted). Drives the bulk select-all state + prunes a
      selection of rows that have since disappeared. {% endcomment %}
-  <div x-init="syncVisibleIds({{ active_assets|asset_ids }}, {{ inactive_assets|asset_ids }})" hidden></div>
+  <div x-init="syncVisibleIds({{ active_assets|asset_ids }}, {{ inactive_assets|asset_ids }}); syncPlaylistScope({{ playlist_scope|json_attr }})" hidden></div>
 
   {% if now_playing %}
   {% comment %} Now-playing banner. Lives inside the #asset-table
@@ -33,7 +38,13 @@
       {% elif now_playing.mimetype == 'video' %}
       <video src="{% url 'anthias_app:assets_preview' asset_id=now_playing.asset_id %}" muted preload="metadata" disablepictureinpicture playsinline tabindex="-1"></video>
       {% elif now_playing.mimetype == 'streaming' %}
+      {% comment %} The persisted row thumbnail is the stream's last
+         grabbed frame — the closest thing to what the screen shows
+         without opening a second camera session per browser. {% endcomment %}
       <i class="ti ti-broadcast"></i>
+      {% if now_playing.metadata.thumb_at %}
+      <img src="{% url 'anthias_app:assets_thumbnail' asset_id=now_playing.asset_id %}?v={{ now_playing.metadata.thumb_at }}" alt="" onerror="this.remove()">
+      {% endif %}
       {% else %}
       <i class="ti ti-world"></i>
       {% endif %}
@@ -48,13 +59,13 @@
   <section id="active-assets-section" class="surface surface--active">
     <header class="surface__header">
       <div class="surface__header-left">
-        {% if active_assets %}
+        {% if active_rows %}
         <label class="asset-select asset-select--all" title="Select all enabled">
           <input type="checkbox" class="app-check-input"
             :checked="sectionAllSelected('active')"
             @change="toggleSection('active', $event.target.checked)"
             x-effect="$el.indeterminate = sectionSomeSelected('active')"
-            aria-label="Select all enabled assets">
+            aria-label="Select everything that is enabled">
         </label>
         {% endif %}
         <h2><i class="ti ti-toggle-right mr-2"></i>Enabled</h2>
@@ -79,6 +90,13 @@
         {% for row in active_rows %}
         {% if row.kind == 'playlist' %}
         {% include "_playlist_row.html" with row=row is_active=True %}
+        {% for child in row.children %}
+        {% if child.kind == 'playlist' %}
+        {% include "_playlist_row.html" with row=child nest=child is_active=True %}
+        {% else %}
+        {% include "_asset_row.html" with asset=child.asset nest=child is_active=True %}
+        {% endif %}
+        {% endfor %}
         {% else %}
         {% include "_asset_row.html" with asset=row.asset is_active=True %}
         {% endif %}
@@ -93,13 +111,13 @@
   <section id="inactive-assets-section" class="surface">
     <header class="surface__header">
       <div class="surface__header-left">
-        {% if inactive_assets %}
+        {% if inactive_rows %}
         <label class="asset-select asset-select--all" title="Select all inactive">
           <input type="checkbox" class="app-check-input"
             :checked="sectionAllSelected('inactive')"
             @change="toggleSection('inactive', $event.target.checked)"
             x-effect="$el.indeterminate = sectionSomeSelected('inactive')"
-            aria-label="Select all inactive assets">
+            aria-label="Select everything that is inactive">
         </label>
         {% endif %}
         <h2><i class="ti ti-player-pause mr-2"></i>Inactive</h2>
@@ -124,6 +142,13 @@
         {% for row in inactive_rows %}
         {% if row.kind == 'playlist' %}
         {% include "_playlist_row.html" with row=row is_active=False %}
+        {% for child in row.children %}
+        {% if child.kind == 'playlist' %}
+        {% include "_playlist_row.html" with row=child nest=child is_active=False %}
+        {% else %}
+        {% include "_asset_row.html" with asset=child.asset nest=child is_active=False %}
+        {% endif %}
+        {% endfor %}
         {% else %}
         {% include "_asset_row.html" with asset=row.asset is_active=False %}
         {% endif %}

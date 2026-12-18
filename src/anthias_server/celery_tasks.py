@@ -431,6 +431,38 @@ def asset_recheck_lock_key(asset_id: str) -> str:
     return f'recheck:{asset_id}:lock'
 
 
+# --- Row thumbnails (lib.thumbnails) ---------------------------------
+#
+# Endpoint-side debounce for the viewer's play-start refresh of a
+# stream's thumbnail: a short-slotted stream looping every few seconds
+# re-grabs a frame at most once per window instead of hitting the
+# camera on every rotation.
+ASSET_THUMBNAIL_QUEUE_DEBOUNCE_S = 45
+
+# Sweep-side retry gate. The hourly sweep re-tries a failed or missing
+# thumbnail at most this often, so an offline camera doesn't get an
+# ffmpeg timeout burned on it every hour forever. (The play-start
+# refresh path above is gated separately and keeps working regardless.)
+ASSET_THUMBNAIL_RETRY_S = 6 * 3600
+
+# One grab is two ffmpeg attempts at 15s plus, for a pre-existing local
+# video, one ffprobe for the natural-length backfill.
+ASSET_THUMBNAIL_SOFT_TIME_LIMIT_S = 60
+ASSET_THUMBNAIL_TIME_LIMIT_S = (
+    ASSET_THUMBNAIL_SOFT_TIME_LIMIT_S + MEDIA_TASK_TIMEOUT_HEADROOM_S
+)
+
+
+def asset_thumbnail_queue_key(asset_id: str) -> str:
+    """Refresh-endpoint queue debounce key (TTL = QUEUE_DEBOUNCE)."""
+    return f'thumb:{asset_id}:queue'
+
+
+def asset_thumbnail_attempt_key(asset_id: str) -> str:
+    """Sweep-side retry gate key (TTL = ASSET_THUMBNAIL_RETRY_S)."""
+    return f'thumb:{asset_id}:attempt'
+
+
 @worker_init.connect
 def wait_for_migrations(**kwargs: Any) -> None:
     """Block worker startup until the server has applied migrations.
@@ -453,6 +485,11 @@ def wait_for_migrations(**kwargs: Any) -> None:
 def setup_periodic_tasks(sender: Any, **kwargs: Any) -> None:
     # Calls cleanup() every hour.
     sender.add_periodic_task(3600, cleanup.s(), name='cleanup')
+    # Hourly no-op when every asset already has its thumbnail; the
+    # per-asset Redis gate bounds retries against dead sources.
+    sender.add_periodic_task(
+        3600, sweep_missing_thumbnails.s(), name='thumbnail_sweep'
+    )
     sender.add_periodic_task(
         60 * 5, get_display_power.s(), name='display_power'
     )
@@ -733,6 +770,120 @@ def send_telemetry_task() -> None:
         )
 
 
+@celery.task(
+    soft_time_limit=ASSET_THUMBNAIL_SOFT_TIME_LIMIT_S,
+    time_limit=ASSET_THUMBNAIL_TIME_LIMIT_S,
+)
+def generate_asset_thumbnail(asset_id: str) -> None:
+    """Write (or refresh) one asset's row thumbnail.
+
+    Success stamps ``metadata['thumb_at']`` (epoch seconds) — the
+    templates key the ``<img>`` and its cache-buster on it — and nudges
+    the dashboard WebSocket so open tables repaint at once. Failure is
+    quiet by design: the row keeps its type icon (or the previous
+    frame) and the sweep retries later.
+    """
+    from anthias_server.lib import thumbnails
+
+    asset = Asset.objects.filter(asset_id=asset_id).first()
+    if asset is None:
+        return
+
+    # Backfill the 1× duration cap for a local video probed before
+    # ``duration_seconds`` was recorded, so the inline duration editor
+    # knows this row's natural length too.
+    uri = asset.uri or ''
+    if (
+        asset.mimetype == 'video'
+        and asset.natural_duration_s() is None
+        and path.isfile(uri)
+    ):
+        probed = get_video_duration(uri)
+        if probed is not None and probed.total_seconds() >= 1:
+            metadata = dict(asset.metadata or {})
+            metadata['duration_seconds'] = int(probed.total_seconds())
+            Asset.objects.filter(asset_id=asset_id).update(metadata=metadata)
+            asset.refresh_from_db()
+
+    try:
+        generated = thumbnails.generate(asset)
+    except SoftTimeLimitExceeded:
+        logger.warning(
+            'generate_asset_thumbnail: %s exceeded %ss; keeping the old '
+            'thumbnail',
+            asset_id,
+            ASSET_THUMBNAIL_SOFT_TIME_LIMIT_S,
+        )
+        return
+    if not generated:
+        return
+
+    # Re-fetch right before the stamp so a concurrent metadata writer
+    # (normalize, recheck) loses at most this one key, not its own.
+    asset.refresh_from_db()
+    metadata = dict(asset.metadata or {})
+    metadata['thumb_at'] = int(time.time())
+    Asset.objects.filter(asset_id=asset_id).update(metadata=metadata)
+
+    from anthias_server.app.consumers import notify_asset_update
+
+    try:
+        notify_asset_update(asset_id)
+    except Exception:
+        logger.exception(
+            'generate_asset_thumbnail: notify failed for %s', asset_id
+        )
+
+
+@celery.task(
+    soft_time_limit=PERIODIC_POKE_SOFT_TIME_LIMIT_S,
+    time_limit=PERIODIC_POKE_TIME_LIMIT_S,
+)
+def sweep_missing_thumbnails() -> None:
+    """Enqueue thumbnail generation for assets that have none.
+
+    Runs hourly and once at worker startup (the upgrade-time backfill
+    for fleets that predate thumbnails). Enqueue-only — the per-asset
+    work happens in ``generate_asset_thumbnail`` under its own time
+    budget — and gated per asset by a Redis SETNX so an unreachable
+    source is retried at most every ASSET_THUMBNAIL_RETRY_S.
+    """
+    from anthias_server.lib import thumbnails
+
+    for asset in Asset.objects.exclude(mimetype='webpage'):
+        if asset.is_processing:
+            continue
+        needs_thumbnail = not thumbnails.has_thumbnail(asset.asset_id)
+        needs_natural_length = (
+            asset.mimetype == 'video'
+            and asset.natural_duration_s() is None
+            and path.isfile(asset.uri or '')
+        )
+        if not needs_thumbnail and not needs_natural_length:
+            continue
+        if not r.set(
+            asset_thumbnail_attempt_key(asset.asset_id),
+            '1',
+            nx=True,
+            ex=ASSET_THUMBNAIL_RETRY_S,
+        ):
+            continue
+        generate_asset_thumbnail.delay(asset.asset_id)
+
+
+@worker_ready.connect
+def kick_thumbnail_backfill(**kwargs: Any) -> None:
+    """Queue one thumbnail sweep at startup.
+
+    ``worker_ready`` for the same reasons as the watchers above, and
+    enqueue-only so a Redis flake here can't take the worker down.
+    """
+    try:
+        sweep_missing_thumbnails.delay()
+    except Exception:
+        logger.exception('Could not queue the thumbnail backfill sweep.')
+
+
 @celery.task
 def cleanup() -> None:
     from anthias_server.lib import backup_helper
@@ -820,6 +971,28 @@ def cleanup() -> None:
             os.remove(entry.path)
         except OSError as e:
             logger.warning('cleanup: could not remove %s: %s', entry.path, e)
+
+    # Thumbnails of deleted assets. Same freshness guard as above so a
+    # thumbnail written just before its asset row commits isn't swept.
+    from anthias_server.lib import thumbnails
+
+    thumb_dir = thumbnails.thumbnail_dir()
+    if path.isdir(thumb_dir):
+        live_ids = set(Asset.objects.values_list('asset_id', flat=True))
+        for entry in os.scandir(thumb_dir):
+            if not entry.is_file():
+                continue
+            stem, ext = path.splitext(entry.name)
+            if ext == '.jpg' and stem in live_ids:
+                continue
+            try:
+                if now - entry.stat().st_mtime < cutoff:
+                    continue
+                os.remove(entry.path)
+            except OSError as e:
+                logger.warning(
+                    'cleanup: could not remove %s: %s', entry.path, e
+                )
 
 
 class _ProbeVideoTask(Task):  # type: ignore[type-arg]

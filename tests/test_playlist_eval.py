@@ -441,3 +441,96 @@ def test_playlist_play_days_gate_the_subtree() -> None:
     with time_machine.travel(_aware(2026, 1, 10, 12)):  # Saturday
         occurrences, _ = evaluate_playlist()
         assert [o.asset.asset_id for o in occurrences] == ['a']
+
+
+# --- per-slot duration/loops overrides ---------------------------------
+
+
+@pytest.mark.django_db
+def test_per_slot_overrides_flow_to_the_viewer_dicts() -> None:
+    """The same asset in two slots: one inherits duration/loops from
+    the asset, the other overrides both — and the two dicts never share
+    the asset's metadata object (cross-contamination guard)."""
+    from anthias_viewer.scheduling import _occurrence_to_dict
+
+    asset = _make_asset('shared', metadata={'loops': 2})
+    playlist = _make_playlist('P')
+    _add(playlist, asset=asset)
+    overridden_item = _add(playlist, asset=asset)
+    overridden_item.duration = 9
+    overridden_item.loops = 7
+    overridden_item.save()
+
+    # A bare Asset.create also mirrors one occurrence into the Default
+    # playlist; this test cares about P's two slots only.
+    occurrences = [
+        occurrence
+        for occurrence in expand_occurrences()
+        if occurrence.asset.asset_id == 'shared'
+        and occurrence.path
+        and occurrence.path[-1].name == 'P'
+    ]
+    assert [o.duration for o in occurrences] == [None, 9]
+    assert [o.loops for o in occurrences] == [None, 7]
+
+    inherited, overridden = (_occurrence_to_dict(o) for o in occurrences)
+    assert inherited['duration'] == 5
+    assert inherited['metadata'].get('loops') == 2
+    assert overridden['duration'] == 9
+    assert overridden['metadata']['loops'] == 7
+    assert inherited['metadata'] is not overridden['metadata']
+    asset.refresh_from_db()
+    assert asset.metadata == {'loops': 2}
+
+
+@pytest.mark.django_db
+def test_video_duration_capped_at_natural_length_in_viewer_dicts() -> None:
+    """The 1× rule at the last gate: whatever the row or the slot
+    override stores, a video's playback duration never exceeds its
+    probed natural length."""
+    from anthias_viewer.scheduling import _occurrence_to_dict
+
+    asset = _make_asset(
+        'vid',
+        mimetype='video',
+        duration=500,
+        metadata={'duration_seconds': 30},
+    )
+    playlist = _make_playlist('P')
+    item = _add(playlist, asset=asset)
+
+    def in_p() -> Any:
+        [occurrence] = [
+            o
+            for o in expand_occurrences()
+            if o.path and o.path[-1].name == 'P'
+        ]
+        return occurrence
+
+    assert _occurrence_to_dict(in_p())['duration'] == 30
+
+    item.duration = 999
+    item.save()
+    assert _occurrence_to_dict(in_p())['duration'] == 30
+
+    item.duration = 12
+    item.save()
+    assert _occurrence_to_dict(in_p())['duration'] == 12
+
+
+@pytest.mark.django_db
+def test_item_effective_helpers_clamp() -> None:
+    asset = _make_asset(
+        'v2x',
+        mimetype='video',
+        duration=20,
+        metadata={'duration_seconds': 20, 'loops': 3},
+    )
+    playlist = _make_playlist('P')
+    item = _add(playlist, asset=asset)
+    assert item.effective_duration() == 20
+    assert item.effective_loops() == 3
+    item.duration = 0  # videos floor at 1s — 0 would skip the slot
+    item.loops = 100000
+    assert item.effective_duration() == 1
+    assert item.effective_loops() == 100

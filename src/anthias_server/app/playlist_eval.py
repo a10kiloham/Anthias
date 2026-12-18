@@ -59,6 +59,11 @@ class Occurrence:
     asset: Asset
     # Root-first chain of ancestor playlists (root ... immediate parent).
     path: list[Playlist] = field(default_factory=list)
+    # Per-slot overrides from the leaf ``PlaylistItem`` (null = inherit
+    # from the asset). Carried here so the viewer's occurrence dicts can
+    # apply them without a second query.
+    duration: int | None = None
+    loops: int | None = None
 
     @property
     def no_repeat_playlist_ids(self) -> list[str]:
@@ -134,6 +139,8 @@ def expand_occurrences() -> list[Occurrence]:
                         ),
                         asset=item.asset,
                         path=next_path,
+                        duration=item.duration,
+                        loops=item.loops,
                     )
                 )
             elif item.child_playlist_id is not None:

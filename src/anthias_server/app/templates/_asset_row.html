@@ -1,6 +1,14 @@
 {% load asset_filters %}
 {% with pills=asset|schedule_pills %}
-<tr data-asset-id="{{ asset.asset_id }}" class="{% if now_playing and asset.asset_id == now_playing.asset_id %}is-playing{% endif %}" data-processing="{{ asset.is_processing|yesno:'true,false' }}" data-name="{{ asset.name|default:''|escape }}" data-duration="{{ asset.duration|default:0 }}" :class="isSelected('{{ asset.asset_id }}') && 'is-selected'">
+{% url 'anthias_app:assets_inline_update' asset_id=asset.asset_id as inline_url %}
+{% if nest.item %}{% url 'anthias_app:playlist_item_update' playlist_id=nest.item.playlist_id item_id=nest.item.id as item_url %}{% endif %}
+{% comment %} `nest` is set only for a row printed under a playlist
+   (see _asset_table.html): {item, depth, ancestors, dimmed}. Such a
+   row is indented, shows only while every playlist above it is
+   expanded, stays out of the drag order (data-nested), and its
+   Duration/Loops edit the playlist slot (nest.item) rather than the
+   asset's defaults. {% endcomment %}
+<tr data-asset-id="{{ asset.asset_id }}" class="{% if now_playing and asset.asset_id == now_playing.asset_id %}is-playing{% endif %}{% if nest %} is-nested{% if nest.dimmed %} is-dimmed{% endif %}{% endif %}"{% if nest %} data-nested="true" x-show="allExpanded({{ nest.ancestors|json_attr }})" x-cloak{% endif %} data-processing="{{ asset.is_processing|yesno:'true,false' }}" data-name="{{ asset.name|default:''|escape }}" data-duration="{{ asset.duration|default:0 }}" :class="isSelected('{{ asset.asset_id }}') && 'is-selected'">
   <td class="asset-select-col" data-label="Select" data-no-label>
     <label class="asset-select">
       <input type="checkbox" class="app-check-input js-row-select"
@@ -10,8 +18,9 @@
     </label>
   </td>
   <td data-label="Name" data-no-label>
-    <div class="asset-cell-name">
-      {% if is_active %}
+    <div class="asset-cell-name"{% if nest %} style="--nest-depth: {{ nest.depth }}"{% endif %}>
+      {% if nest %}<i class="ti ti-corner-down-right asset-cell-name__branch" aria-hidden="true"></i>
+      {% elif is_active %}
       {% comment %} Three ways to reorder, so none of them is required:
          drag the grip, focus it and press the arrow keys, or click it
          for the move menu below (WCAG 2.5.7, a single-pointer path that
@@ -25,15 +34,11 @@
         <button type="button" class="reorder-menu__item" data-move="bottom"><i class="ti ti-arrow-bar-to-down" aria-hidden="true"></i>Move to bottom</button>
       </div>
       {% endif %}
-      <span class="asset-cell-name__icon">
-        {% if asset.mimetype == 'image' %}<i class="ti ti-photo"></i>
-        {% elif asset.mimetype == 'video' %}<i class="ti ti-video"></i>
-        {% elif asset.mimetype == 'streaming' %}<i class="ti ti-broadcast"></i>
-        {% else %}<i class="ti ti-world"></i>
-        {% endif %}
-      </span>
+      {% include "_asset_thumb.html" with asset=asset %}
       <span class="asset-cell-name__title">
-        <span class="asset-cell-name__primary" title="{{ asset.name }}">{{ asset.name }}</span>
+        <span class="asset-cell-name__primary">
+          {% include "_inline_edit.html" with url=inline_url field='name' value=asset.name kind='text' label='Asset name' title='Click to rename — the name changes everywhere this asset is used' schedule=1 %}
+        </span>
         {% with address=asset|asset_address %}{% if address %}
         <span class="asset-cell-name__address" title="{{ address }}">{{ address }}</span>
         {% endif %}{% endwith %}
@@ -72,8 +77,26 @@
     </div>
   </td>
   {% endwith %}
-  <td data-label="Duration">{{ asset.duration|humanize_duration }}</td>
-  <td data-label="Loops">{{ asset|asset_loops }}×</td>
+  {% comment %} Duration / Loops: click-to-edit in place. A top-level
+     row edits the asset's defaults; a nested row edits its playlist
+     slot (so the same asset can differ per use). A video's duration is
+     capped at 1× its own length — the input snaps back live and the
+     server clamps again. {% endcomment %}
+  {% if nest.item %}
+  <td data-label="Duration" class="{% if nest.item.duration is not None %}is-overridden{% endif %}">
+    {% include "_inline_edit.html" with url=item_url field='duration' value=nest.item.effective_duration display=nest.item.effective_duration|humanize_duration kind='number' min=0 max=asset.natural_duration_s label='Seconds this slot plays' title='Click to edit this slot’s play time' schedule=1 %}
+  </td>
+  <td data-label="Loops" class="{% if nest.item.loops is not None %}is-overridden{% endif %}">
+    {% include "_inline_edit.html" with url=item_url field='loops' value=nest.item.effective_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row for this slot' title='Click to edit how many times this slot plays in a row' schedule=1 %}
+  </td>
+  {% else %}
+  <td data-label="Duration">
+    {% include "_inline_edit.html" with url=inline_url field='duration' value=asset.duration|default:0 display=asset.duration|humanize_duration kind='number' min=0 max=asset.natural_duration_s label='Seconds on screen' title='Click to edit the time on screen' schedule=1 %}
+  </td>
+  <td data-label="Loops">
+    {% include "_inline_edit.html" with url=inline_url field='loops' value=asset|asset_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row' title='Click to edit how many times this plays in a row' schedule=1 %}
+  </td>
+  {% endif %}
   <td data-label="Enabled">
     {% if asset.is_processing %}
     <span class="processing-pill"><i class="ti ti-refresh"></i>Processing</span>
@@ -93,7 +116,12 @@
       <i class="ti ti-alert-triangle"></i>Failed
     </button>
     {% else %}
-    <form method="post" action="{% url 'anthias_app:assets_toggle' asset_id=asset.asset_id %}" class="m-0">
+    {% comment %} hx-post keeps the flip instant: the checkbox shows
+       the new state immediately and the partial swap confirms it —
+       no full-page reload. {% endcomment %}
+    <form method="post" action="{% url 'anthias_app:assets_toggle' asset_id=asset.asset_id %}"
+          hx-post="{% url 'anthias_app:assets_toggle' asset_id=asset.asset_id %}"
+          hx-target="#asset-table" hx-swap="outerHTML" class="m-0">
       {% csrf_token %}
       <div class="app-check app-switch activity-toggle m-0">
         <input
@@ -134,7 +162,7 @@
         <button
           type="submit"
           class="app-btn app-btn-icon"
-          title="Schedule again (adds another playlist slot for this asset — manage slots on the Playlists page)"
+          title="Schedule again (adds another slot for this asset — each slot can have its own duration and loops)"
           {% if asset.is_processing %}disabled{% endif %}
         ><i class="ti ti-copy"></i></button>
       </form>

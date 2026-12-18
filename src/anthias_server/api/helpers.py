@@ -1,4 +1,5 @@
 import json
+import logging
 from typing import Any
 
 from dateutil import parser as date_parser
@@ -15,6 +16,8 @@ from anthias_server.app.models import (
 )
 from anthias_server.processing import dispatch_pending_normalize
 from anthias_server.settings import ViewerPublisher
+
+logger = logging.getLogger(__name__)
 
 
 def update_asset(asset: dict[str, Any], data: dict[str, Any]) -> None:
@@ -113,6 +116,19 @@ def persist_new_asset(serializer: Any) -> Asset:
         active_asset_ids.insert(asset.play_order, asset.asset_id)
     save_active_assets_ordering(active_asset_ids)
     asset.refresh_from_db()
+    if not asset.is_processing:
+        # Rows that skip the normalize pipeline (streams, remote
+        # images/videos, webpages — the latter a cheap no-op) get their
+        # row thumbnail queued here; processing rows get it when the
+        # pipeline finishes. Best-effort: the hourly sweep backfills.
+        try:
+            from anthias_server.celery_tasks import generate_asset_thumbnail
+
+            generate_asset_thumbnail.delay(asset.asset_id)
+        except Exception:
+            logger.exception(
+                'thumbnail dispatch failed for %s', asset.asset_id
+            )
     return asset
 
 

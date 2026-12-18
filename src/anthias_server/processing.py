@@ -578,6 +578,18 @@ def _notify(asset_id: str, *, reload_viewer: bool = True) -> None:
             # Redis flake here doesn't block the operator from
             # seeing the new asset.
             logger.exception('normalize task: viewer reload publish failed')
+        # The row just reached its terminal state, so the file at
+        # ``Asset.uri`` is the one to thumbnail. Lazy import: celery_tasks
+        # imports this module, so a top-level import would be circular.
+        try:
+            from anthias_server.celery_tasks import generate_asset_thumbnail
+
+            generate_asset_thumbnail.delay(asset_id)
+        except Exception:
+            # The hourly sweep backfills any thumbnail missed here.
+            logger.exception(
+                'normalize task: thumbnail dispatch failed for %s', asset_id
+            )
     try:
         notify_asset_update(asset_id)
     except Exception:
@@ -1476,6 +1488,10 @@ _VIDEO_METADATA_KEYS = (
     'video_height',
     'video_fps',
     'audio_codec',
+    # The file's own length. Persisted so duration edits can be capped
+    # at 1× the natural length (Asset.natural_duration_s) even after
+    # the operator shortens ``duration``.
+    'duration_seconds',
 )
 
 

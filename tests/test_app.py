@@ -1226,19 +1226,26 @@ def test_edit_refresh_interval_hidden_for_non_webpage(
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_edit_duration_disabled_for_video(
+def test_edit_duration_editable_for_video_capped_at_natural(
     reset_assets: None, page: Page
 ) -> None:
-    """Video duration is owned by the ffprobe pipeline; the edit form
-    must render it disabled so the probed value can't be clobbered —
-    but it must SHOW the probed length, not a hardcoded 0."""
+    """A video's duration is editable but capped at 1× its probed
+    length (metadata.duration_seconds): shorter cuts the slot, longer
+    snaps back — Loops is how a video repeats. The input carries the
+    cap as its max attribute and shows the probed length."""
     Asset.objects.create(
-        **{**asset_active, 'mimetype': 'video', 'duration': 42}
+        **{
+            **asset_active,
+            'mimetype': 'video',
+            'duration': 42,
+            'metadata': {'duration_seconds': 42},
+        }
     )
     page.goto(BASE_URL)
     _open_edit_modal(page, asset_active['asset_id'])
-    expect(page.locator('#edit-duration')).to_be_disabled()
+    expect(page.locator('#edit-duration')).to_be_enabled()
     expect(page.locator('#edit-duration')).to_have_value('42')
+    expect(page.locator('#edit-duration')).to_have_attribute('max', '42')
 
     status = _submit_edit_form(page, asset_active['asset_id'])
     assert status < 500

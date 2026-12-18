@@ -150,6 +150,11 @@ urlpatterns = [
         name='playlist_move_item',
     ),
     path(
+        'playlists/<str:playlist_id>/items/<int:item_id>/update/',
+        views.playlist_item_update,
+        name='playlist_item_update',
+    ),
+    path(
         'playlists/<str:playlist_id>/order/',
         views.playlist_order,
         name='playlist_order',
@@ -197,6 +202,11 @@ urlpatterns = [
         name='assets_toggle',
     ),
     path(
+        'assets/<str:asset_id>/inline/',
+        views.assets_inline_update,
+        name='assets_inline_update',
+    ),
+    path(
         'assets/<str:asset_id>/duplicate/',
         views.assets_duplicate,
         name='assets_duplicate',
@@ -220,6 +230,11 @@ urlpatterns = [
         'assets/<str:asset_id>/snapshot/',
         views.assets_snapshot,
         name='assets_snapshot',
+    ),
+    path(
+        'assets/<str:asset_id>/thumbnail/',
+        views.assets_thumbnail,
+        name='assets_thumbnail',
     ),
 ]
 

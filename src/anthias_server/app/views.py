@@ -3,7 +3,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import tarfile
 import uuid
 from contextlib import suppress
@@ -390,7 +389,12 @@ def assets_table_partial(request: HttpRequest) -> HttpResponse:
     by the home page and after every successful write."""
     from django.shortcuts import render as _render
 
-    return _render(request, '_asset_table.html', page_context.assets())
+    context = page_context.assets()
+    # The "Next: …" legend rides along out-of-band (see
+    # _asset_table_response), keeping the header label fresh on every
+    # poll tick.
+    context['oob'] = True
+    return _render(request, '_asset_table.html', context)
 
 
 def _camera_uri(raw: str) -> str:
@@ -545,7 +549,7 @@ def assets_create(request: HttpRequest) -> HttpResponse:
     name = uri_without_credentials(uri)
     if is_camera:
         name = (request.POST.get('camera_name') or '').strip() or name
-    Asset.objects.create(
+    asset = Asset.objects.create(
         name=name,
         uri=uri,
         mimetype=mimetype,
@@ -556,9 +560,27 @@ def assets_create(request: HttpRequest) -> HttpResponse:
         start_date=now,
         end_date=default_end_date(mimetype, now),
     )
+    # Remote images/videos and camera streams never pass through the
+    # normalize pipeline (whose completion is the thumbnail trigger for
+    # uploads), so their row thumbnail is queued right here.
+    _dispatch_thumbnail(asset.asset_id)
     return _asset_table_response(
         request, toast=('success', 'Asset added'), offer_review_cta=True
     )
+
+
+def _dispatch_thumbnail(asset_id: str) -> None:
+    """Queue row-thumbnail generation (``lib.thumbnails``) for an asset.
+
+    Lazy import — ``celery_tasks`` pulls in the whole worker module —
+    and best-effort: the hourly sweep backfills anything missed here.
+    """
+    try:
+        from anthias_server.celery_tasks import generate_asset_thumbnail
+
+        generate_asset_thumbnail.delay(asset_id)
+    except Exception:
+        logger.exception('thumbnail dispatch failed for %s', asset_id)
 
 
 def _host_allowed(host: str) -> bool:
@@ -998,6 +1020,10 @@ def assets_upload(request: HttpRequest) -> HttpResponse:
             ),
             offer_review_cta=True,
         )
+    # An image that needs no pipeline pass never reaches the normalize
+    # tasks (whose completion is the thumbnail trigger), so its row
+    # thumbnail is queued right here.
+    _dispatch_thumbnail(asset.asset_id)
     return _asset_table_response(
         request,
         toast=('success', f'Uploaded {upload_name}'),
@@ -1084,22 +1110,16 @@ def assets_update(request: HttpRequest, asset_id: str) -> HttpResponse:
     # update would let the row desync from the actual content (an image
     # row marked as 'webpage', etc.). The edit modal renders mimetype
     # read-only for the same reason.
-    if asset.mimetype == 'video':
-        # Video duration is owned by the probe_video_duration Celery
-        # task, not the edit form. Leave the persisted value alone so
-        # an edit doesn't clobber the probed length back to 0. The
-        # edit form already disables the duration input for videos
-        # (`:disabled="editAsset.mimetype === 'video'"`); this branch
-        # is the matching server-side guard against hand-crafted POSTs
-        # that try to write a duration anyway.
-        pass
-    else:
-        # Clamp (rather than reject) like the refresh-interval handler
-        # below — an out-of-range duration would crash-loop the
-        # viewer's Event.wait (Sentry ANTHIAS-3E).
-        asset.duration = clamp_duration(
-            request.POST.get('duration') or asset.duration or 0
-        )
+    # Clamp (rather than reject) like the refresh-interval handler
+    # below — an out-of-range duration would crash-loop the viewer's
+    # Event.wait (Sentry ANTHIAS-3E). For videos the per-asset clamp
+    # additionally caps at 1× the probed natural length: a video can be
+    # cut short but never padded past its own runtime (loops is how a
+    # video repeats), so a too-large entry snaps back to the file
+    # length rather than erroring.
+    asset.duration = asset.clamp_duration_for(
+        request.POST.get('duration') or asset.duration or 0
+    )
     asset.nocache = _checkbox(request, 'nocache')
     asset.skip_asset_check = _checkbox(request, 'skip_asset_check')
     asset.skip_ssl_verify = _checkbox(request, 'skip_ssl_verify')
@@ -1307,6 +1327,115 @@ def assets_toggle(request: HttpRequest, asset_id: str) -> HttpResponse:
 
 @authorized
 @require_http_methods(['POST'])
+def assets_inline_update(request: HttpRequest, asset_id: str) -> HttpResponse:
+    """Single-field edits from the tables' click-to-edit controls.
+
+    Accepts any of ``name`` / ``duration`` / ``loops``; only posted
+    fields change. Values are clamped, never rejected — a video
+    duration past its natural length snaps back to 1× and the
+    re-rendered partial shows what actually stuck. Renaming propagates
+    to every use by construction: the name lives on the shared Asset.
+
+    Same dual-surface convention as the playlist endpoints: a form that
+    posts ``return=schedule`` gets the asset-table partial back, the
+    playlists outline gets the tree.
+    """
+    from anthias_server.app.models import Asset, clamp_loops
+
+    asset = Asset.objects.filter(asset_id=asset_id).first()
+    if asset is None:
+        return _playlists_response(
+            request, toast=('info', 'Asset no longer exists')
+        )
+
+    toast: tuple[str, str] | None = ('success', 'Saved')
+    update_fields: list[str] = []
+    if 'name' in request.POST:
+        name = (request.POST.get('name') or '').strip()
+        if name:
+            asset.name = name
+            update_fields.append('name')
+        else:
+            toast = ('info', 'A name cannot be empty')
+    requested = (request.POST.get('duration') or '').strip()
+    # An empty number input (cleared, then saved) keeps the current
+    # value — clamping '' would silently floor a video to 1s.
+    if 'duration' in request.POST and requested:
+        asset.duration = asset.clamp_duration_for(requested)
+        update_fields.append('duration')
+        try:
+            snapped_back = int(requested) > asset.duration
+        except (TypeError, ValueError):
+            snapped_back = False
+        if snapped_back and asset.mimetype == 'video':
+            toast = (
+                'info',
+                (
+                    'A video plays at most its own length — '
+                    f'set to {asset.duration}s. Use loops to repeat it.'
+                ),
+            )
+    raw_loops = (request.POST.get('loops') or '').strip()
+    if 'loops' in request.POST and raw_loops:
+        metadata = dict(asset.metadata or {})
+        loops = clamp_loops(raw_loops)
+        # The default (1) is stored as an absent key, matching the v2
+        # serializer, so a reset-to-1 leaves the row pristine.
+        if loops == 1:
+            metadata.pop('loops', None)
+        else:
+            metadata['loops'] = loops
+        asset.metadata = metadata
+        update_fields.append('metadata')
+    if update_fields:
+        asset.save(update_fields=update_fields)
+        ViewerPublisher.get_instance().send_to_viewer('reload')
+    return _playlists_response(request, toast=toast)
+
+
+@authorized
+@require_http_methods(['POST'])
+def playlist_item_update(
+    request: HttpRequest, playlist_id: str, item_id: int
+) -> HttpResponse:
+    """Per-slot duration/loops overrides, from the outline's
+    click-to-edit controls.
+
+    The same asset scheduled twice can differ per slot; an empty value
+    clears the override back to "inherit from the asset". Numbers are
+    clamped exactly like the asset-level path (videos never exceed 1×).
+    """
+    from anthias_server.app.models import PlaylistItem, clamp_loops
+
+    item = (
+        PlaylistItem.objects.filter(id=item_id, playlist_id=playlist_id)
+        .select_related('asset')
+        .first()
+    )
+    if item is None or item.asset is None:
+        return _playlists_response(
+            request, toast=('info', 'That slot no longer exists')
+        )
+
+    update_fields: list[str] = []
+    if 'duration' in request.POST:
+        raw = (request.POST.get('duration') or '').strip()
+        item.duration = (
+            None if raw == '' else item.asset.clamp_duration_for(raw)
+        )
+        update_fields.append('duration')
+    if 'loops' in request.POST:
+        raw = (request.POST.get('loops') or '').strip()
+        item.loops = None if raw == '' else clamp_loops(raw)
+        update_fields.append('loops')
+    if update_fields:
+        item.save(update_fields=update_fields)
+        ViewerPublisher.get_instance().send_to_viewer('reload')
+    return _playlists_response(request, toast=('success', 'Saved'))
+
+
+@authorized
+@require_http_methods(['POST'])
 def assets_duplicate(request: HttpRequest, asset_id: str) -> HttpResponse:
     from anthias_server.app.helpers import (
         AssetDuplicationError,
@@ -1365,6 +1494,26 @@ def _bulk_ids(request: HttpRequest) -> list[str]:
     return [i for i in parts if i]
 
 
+def _bulk_playlist_ids(request: HttpRequest) -> list[str]:
+    """The playlists in a bulk selection (``playlist_ids`` = "a,b,c").
+
+    Sent alongside ``ids`` by the bulk bar when playlist rows are
+    ticked; absent from older clients, which select assets only.
+    """
+    raw = request.POST.get('playlist_ids', '')
+    return [i for i in (part.strip() for part in raw.split(',')) if i]
+
+
+def _bulk_summary(assets: int, playlists: int) -> str:
+    """'3 assets', '1 playlist' or '3 assets and 1 playlist'."""
+    parts = []
+    if assets:
+        parts.append(f'{assets} asset{_pluralize(assets)}')
+    if playlists:
+        parts.append(f'{playlists} playlist{_pluralize(playlists)}')
+    return ' and '.join(parts)
+
+
 def _pluralize(count: int, suffix: str = 's') -> str:
     return '' if count == 1 else suffix
 
@@ -1379,11 +1528,18 @@ def assets_bulk_action(request: HttpRequest) -> HttpResponse:
     A single table partial + viewer reload covers the whole batch
     rather than one round-trip per row, which is the painful workaround
     this feature replaces (#3046).
+
+    Enable / disable also take ``playlist_ids``: the playlist rows
+    ticked in the Schedule table. Ticking a playlist there ticks its
+    contents too, so the client sends the whole subtree and this view
+    applies the action to exactly what it was sent. Delete stays
+    asset-only; a playlist is deleted from its own row.
     """
-    from anthias_server.app.models import Asset
+    from anthias_server.app.models import Asset, Playlist
 
     action = request.POST.get('action', '')
     ids = _bulk_ids(request)
+    playlist_ids = _bulk_playlist_ids(request) if action != 'delete' else []
     # Toast on the degenerate cases instead of a silent no-toast 2xx —
     # the client's success gate treats the latter as success and would
     # clear the selection (e.g. an empty POST racing a table swap, or a
@@ -1393,7 +1549,7 @@ def assets_bulk_action(request: HttpRequest) -> HttpResponse:
             request,
             toast=('error', 'Unknown bulk action'),
         )
-    if not ids:
+    if not ids and not playlist_ids:
         return _asset_table_response(
             request,
             toast=('info', 'No assets selected'),
@@ -1433,7 +1589,13 @@ def assets_bulk_action(request: HttpRequest) -> HttpResponse:
     enabled = action == 'enable'
     qs = Asset.objects.filter(asset_id__in=ids)
     count = qs.count()
-    if not count:
+    # The Default playlist is the Schedule itself, never a row; keep a
+    # hand-built request from switching the whole schedule off.
+    playlist_qs = Playlist.objects.filter(
+        playlist_id__in=playlist_ids, is_default=False
+    )
+    playlist_count = playlist_qs.count()
+    if not count and not playlist_count:
         # A genuinely empty match (stale ids) — toast so the client's
         # success gate keeps the selection and the operator sees why.
         return _asset_table_response(
@@ -1441,11 +1603,12 @@ def assets_bulk_action(request: HttpRequest) -> HttpResponse:
             toast=('info', 'No matching assets selected'),
         )
     qs.update(is_enabled=enabled)
+    playlist_qs.update(is_enabled=enabled)
     ViewerPublisher.get_instance().send_to_viewer('reload')
     verb = 'enabled' if enabled else 'disabled'
     return _asset_table_response(
         request,
-        toast=('success', f'{count} asset{_pluralize(count)} {verb}'),
+        toast=('success', f'{_bulk_summary(count, playlist_count)} {verb}'),
     )
 
 
@@ -1873,45 +2036,36 @@ def assets_snapshot(request: HttpRequest, asset_id: str) -> HttpResponse:
         or not is_streaming_uri(uri)
     ):
         return HttpResponse(status=404)
-    command = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin']
-    if urlparse(uri).scheme.lower() == 'rtsp':
-        # TCP: a UDP session through a container bridge commonly loses
-        # the packets that carry the keyframe.
-        command += ['-rtsp_transport', 'tcp']
-    command += [
-        # Keyframes only. Joining a stream mid-way, the first frames
-        # refer to pictures that were never received and decode to a
-        # grey smear; the first keyframe is the first real picture.
-        '-skip_frame',
-        'nokey',
-        '-i',
-        uri,
-        '-an',
-        '-frames:v',
-        '1',
-        '-vf',
-        f"scale='min({SNAPSHOT_MAX_WIDTH},iw)':-2",
-        '-q:v',
-        '5',
-        '-f',
-        'image2pipe',
-        '-vcodec',
-        'mjpeg',
-        'pipe:1',
-    ]
-    try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            timeout=SNAPSHOT_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    from anthias_server.lib.thumbnails import grab_video_frame
+
+    frame = grab_video_frame(
+        uri, max_width=SNAPSHOT_MAX_WIDTH, timeout_s=SNAPSHOT_TIMEOUT_S
+    )
+    if frame is None:
         return HttpResponse(status=502)
-    if result.returncode != 0 or not result.stdout:
-        return HttpResponse(status=502)
-    response = HttpResponse(result.stdout, content_type='image/jpeg')
+    response = HttpResponse(frame, content_type='image/jpeg')
     response['Cache-Control'] = 'no-store'
+    return response
+
+
+@authorized
+@require_http_methods(['GET'])
+def assets_thumbnail(request: HttpRequest, asset_id: str) -> HttpResponseBase:
+    """The asset's persisted row thumbnail, as written by the celery
+    task into ``<assetdir>/.thumbnails/`` (``lib.thumbnails``).
+
+    404 until one has been generated — the row shows its type icon
+    meanwhile. The template URL carries ``?v=<thumb_at>`` so the
+    year-long cache below can never pin a stale frame: a refreshed
+    thumbnail gets a new stamp and therefore a new URL.
+    """
+    from anthias_server.lib.thumbnails import thumbnail_path
+
+    file_path = thumbnail_path(asset_id)
+    if not path.isfile(file_path):
+        return HttpResponse(status=404)
+    response = stream_file_response(request, file_path, as_attachment=False)
+    response['Cache-Control'] = 'private, max-age=31536000, immutable'
     return response
 
 
@@ -1919,9 +2073,17 @@ def assets_snapshot(request: HttpRequest, asset_id: str) -> HttpResponse:
 @require_http_methods(['POST'])
 def assets_control(request: HttpRequest, command: str) -> HttpResponse:
     """Previous / Next playback. Dispatches the same Redis pub/sub
-    command the API mixin sends."""
+    command the API mixin sends.
+
+    An htmx POST (the header buttons) gets the table partial back so
+    the now-playing banner and the Next legend repaint immediately
+    instead of waiting for a full page reload; a plain form submit
+    keeps the old redirect behaviour.
+    """
     if command in ('previous', 'next'):
         ViewerPublisher.get_instance().send_to_viewer(command)
+    if request.headers.get('HX-Request'):
+        return _asset_table_response(request)
     return redirect(reverse('anthias_app:home'))
 
 
@@ -1955,7 +2117,12 @@ def _asset_table_response(
     if request.headers.get('HX-Request'):
         from django.shortcuts import render as _render
 
-        response = _render(request, '_asset_table.html', page_context.assets())
+        context = page_context.assets()
+        # Out-of-band swaps (the Next legend beside the header's Next
+        # button) ride along only on htmx responses: on the full-page
+        # render the template would otherwise emit a duplicate element.
+        context['oob'] = True
+        response = _render(request, '_asset_table.html', context)
         if toast is not None:
             _set_toast_header(response, toast[0], toast[1])
         if offer_review_cta:

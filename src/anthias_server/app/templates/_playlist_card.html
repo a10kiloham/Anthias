@@ -205,16 +205,7 @@
         </button>
         <input type="checkbox" class="app-check-input playlist-check" data-select-item="{{ entry.item.id }}"
                aria-label="Select {{ entry.asset.name|default:'asset' }}">
-        {% if entry.asset.mimetype == 'image' %}
-        <img class="playlist-items__thumb" loading="lazy" alt=""
-             src="{% url 'anthias_app:assets_preview' asset_id=entry.asset.asset_id %}">
-        {% else %}
-        <span class="playlist-items__thumb playlist-items__thumb--icon">
-          {% if entry.asset.mimetype == 'video' %}<i class="ti ti-video"></i>
-          {% elif entry.asset.mimetype == 'streaming' %}<i class="ti ti-broadcast"></i>
-          {% else %}<i class="ti ti-world"></i>{% endif %}
-        </span>
-        {% endif %}
+        {% include "_asset_thumb.html" with asset=entry.asset %}
         <span class="playlist-row__name">
           <span class="playlist-row__title">{{ entry.asset.name }}</span>
           {% if not entry.asset.is_enabled %}
@@ -224,7 +215,17 @@
           <span class="playlist-items__address" title="{{ address }}">{{ address }}</span>
           {% endif %}{% endwith %}
         </span>
-        <span class="playlist-items__duration">{{ entry.asset.duration|humanize_duration }}</span>
+        {% url 'anthias_app:playlist_item_update' playlist_id=node.playlist.playlist_id item_id=entry.item.id as item_url %}
+        {% comment %} Per-slot duration / loops: click to edit in
+           place. The same asset in two slots can differ; a value that
+           matches the asset's own is inherited, an override shows
+           tinted. Videos cap at 1× their own length. {% endcomment %}
+        <span class="playlist-items__timing{% if entry.item.duration is not None %} is-overridden{% endif %}">
+          {% include "_inline_edit.html" with url=item_url field='duration' value=entry.item.effective_duration display=entry.item.effective_duration|humanize_duration kind='number' min=0 max=entry.asset.natural_duration_s label='Seconds this slot plays' title='Click to edit this slot’s play time' target='#playlist-tree' %}
+        </span>
+        <span class="playlist-items__timing{% if entry.item.loops is not None %} is-overridden{% endif %}">
+          {% include "_inline_edit.html" with url=item_url field='loops' value=entry.item.effective_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row for this slot' title='Click to edit how many times this slot plays in a row' target='#playlist-tree' %}
+        </span>
         <span class="playlist-items__actions">
           {% comment %} The preview and edit dialogs live on the
              Schedule page; ?preview= / ?edit= open them there for
