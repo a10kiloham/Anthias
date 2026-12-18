@@ -189,6 +189,5 @@ _styles.scss, bun test file.
 - [x] Playwright: desktop 1440 + mobile 390×844 screenshots of home +
   playlists; interactive checks: inline edit survives poll, toggle
   instant, legend updates, expand/collapse, snap-back.
-- [ ] Full gates; commit; push.
-- [ ] After CI images build: deploy ledwall5 (user's device, standing
-  pattern), verify playing + thumbnails appear.
+- [x] Full gates; commit; push. (e09314e7 + f54d5227 + e39652a7; CI green incl. dispatched image build)
+- [x] After CI images build: deploy ledwall5. (2026-12-18: e39652a-pi5 live; migration 0016 applied, thumbnail sweep backfilled 68 thumbs with 0 task errors, Next legend answering, viewer playing)
