@@ -1045,7 +1045,9 @@ def test_edit_changes_duration(reset_assets: None, page: Page) -> None:
     ).click()
     _wait_alpine(page, 'state.mode', 'edit')
 
-    page.locator('input[name="duration"]').fill('333')
+    # #edit-duration, not a bare name selector: every table row now
+    # carries a click-to-edit duration input of the same name.
+    page.locator('#edit-duration').fill('333')
     page.locator('form[action*="/update"] button[type="submit"]').click()
 
     _wait_db(
@@ -2193,11 +2195,12 @@ def test_skip_buttons_publish_correct_command(
             command = data[len('viewer ') :]
             seen.append(command)
             # The now-playing banner polls over the same channel
-            # (``viewer current_asset_id&<correlation-id>``) whenever
-            # the home page renders, so its frames can interleave with
-            # the button's publish — skip them instead of asserting on
-            # the first frame that happens to arrive.
-            if command.startswith('current_asset_id'):
+            # (``viewer playback_state&<correlation-id>``, formerly
+            # ``current_asset_id&…``) whenever the home page renders,
+            # so its frames can interleave with the button's publish —
+            # skip them instead of asserting on the first frame that
+            # happens to arrive.
+            if command.startswith(('current_asset_id', 'playback_state')):
                 continue
             published = command
             break
