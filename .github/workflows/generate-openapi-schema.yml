@@ -127,6 +127,10 @@ jobs:
 
       - name: Start the Containers
         run: |
+          # docker-compose.dev.yml expects the dev box's shared reverse-
+          # proxy network to already exist (external: true); on a fresh
+          # CI runner nothing has created it.
+          docker network create caddynet
           docker compose up -d
 
       - name: Generate OpenAPI Schema
