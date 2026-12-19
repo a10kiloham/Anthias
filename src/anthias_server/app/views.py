@@ -390,10 +390,6 @@ def assets_table_partial(request: HttpRequest) -> HttpResponse:
     from django.shortcuts import render as _render
 
     context = page_context.assets()
-    # The "Next: …" legend rides along out-of-band (see
-    # _asset_table_response), keeping the header label fresh on every
-    # poll tick.
-    context['oob'] = True
     return _render(request, '_asset_table.html', context)
 
 
@@ -2118,10 +2114,6 @@ def _asset_table_response(
         from django.shortcuts import render as _render
 
         context = page_context.assets()
-        # Out-of-band swaps (the Next legend beside the header's Next
-        # button) ride along only on htmx responses: on the full-page
-        # render the template would otherwise emit a duplicate element.
-        context['oob'] = True
         response = _render(request, '_asset_table.html', context)
         if toast is not None:
             _set_toast_header(response, toast[0], toast[1])

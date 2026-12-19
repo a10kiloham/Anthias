@@ -13,11 +13,6 @@
   data-order-url="{% url 'anthias_app:assets_order' %}"
   class="flex flex-col gap-4"
 >
-  {% comment %} Out-of-band update for the "Next: …" legend beside the
-     header's Next button — rides along on every htmx response (the 5 s
-     poll included) but never on the full-page render, where home.html
-     prints the real element. {% endcomment %}
-  {% if oob %}{% include "_up_next_legend.html" with oob=True %}{% endif %}
   {% comment %} Republish the on-screen asset ids to the homeApp Alpine
      scope after every swap (x-init re-fires when this element is
      re-inserted). Drives the bulk select-all state + prunes a
@@ -52,6 +47,7 @@
     <span class="now-playing-card__meta">
       <span class="now-playing-card__label"><span class="now-playing-card__dot" aria-hidden="true"></span>Now playing</span>
       <span class="now-playing-card__name" title="{{ now_playing.name|default:now_playing.uri }}">{{ now_playing.name|default:now_playing.uri }}</span>
+      {% include "_up_next_legend.html" %}
     </span>
   </section>
   {% endif %}

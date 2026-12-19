@@ -1,10 +1,11 @@
-{% comment %} The "Next: <name>" legend beside the header's Next
-   button. Rendered once by home.html on the full page, then kept
-   fresh by an hx-swap-oob copy inside every #asset-table response
-   (the 5 s poll included) — pass oob=True there. An empty
-   up_next_name (viewer idle or unreachable) hides the text but keeps
-   the element, so the out-of-band swap always has a target. {% endcomment %}
-<span id="up-next-legend" class="up-next-legend"{% if oob %} hx-swap-oob="true"{% endif %}{% if not up_next_name %} hidden{% endif %}>
+{% comment %} The "Next: <name>" legend inside the now-playing
+   banner, just below the current asset's title. The banner lives in
+   the #asset-table partial, so the 5 s poll and every write keep the
+   legend fresh with no out-of-band plumbing. An empty up_next_name
+   (viewer idle or unreachable) drops the element. {% endcomment %}
+{% if up_next_name %}
+<span id="up-next-legend" class="up-next-legend">
   <span class="up-next-legend__label">Next:</span>
   <span class="up-next-legend__name" title="{{ up_next_name }}">{{ up_next_name }}</span>
 </span>
+{% endif %}

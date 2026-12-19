@@ -6177,12 +6177,12 @@ def test_rows_carry_inline_editors(client: Client, asset: Asset) -> None:
 
 
 @pytest.mark.django_db
-def test_up_next_legend_oob_on_htmx_only(
+def test_up_next_legend_sits_under_the_now_playing_title(
     client: Client, asset: Asset, now_playing_reply: Any
 ) -> None:
-    """The legend element appears once in the full page (no oob
-    attribute) and once more as an hx-swap-oob rider in every htmx
-    table response, carrying the viewer's next asset name."""
+    """The legend renders inside the now-playing banner, after the
+    current asset's title, on the full page and on every table
+    partial alike — no out-of-band copy anywhere."""
     collector = now_playing_reply(
         {
             'current_asset_id': asset.asset_id,
@@ -6201,10 +6201,34 @@ def test_up_next_legend_oob_on_htmx_only(
         partial = client.get(
             reverse('anthias_app:assets_table'), headers={'HX-Request': 'true'}
         ).content.decode()
-    assert page.count('id="up-next-legend"') == 1
-    assert 'hx-swap-oob' not in page.split('id="up-next-legend"')[1][:60]
-    assert 'hx-swap-oob="true"' in partial
-    assert 'Big Buck Bunny' in partial
+    for body in (page, partial):
+        assert body.count('id="up-next-legend"') == 1
+        assert 'hx-swap-oob' not in body
+        assert 'Big Buck Bunny' in body
+        banner = body.split('now-playing-card__name', 1)[1]
+        assert banner.index('id="up-next-legend"') < banner.index('</section>')
+
+
+@pytest.mark.django_db
+def test_up_next_legend_absent_when_viewer_has_no_next(
+    client: Client, asset: Asset, now_playing_reply: Any
+) -> None:
+    collector = now_playing_reply(
+        {
+            'current_asset_id': asset.asset_id,
+            'next_asset_id': None,
+            'next_asset_name': '',
+        }
+    )
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        page = client.get(reverse('anthias_app:home')).content.decode()
+    assert 'id="up-next-legend"' not in page
 
 
 @pytest.mark.django_db

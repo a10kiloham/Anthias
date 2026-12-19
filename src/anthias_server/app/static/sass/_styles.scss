@@ -753,22 +753,15 @@ td.is-overridden .inline-edit__value,
 }
 
 // -----------------------------------------------------------------------------
-// "Next: …" legend beside the header's Next button
+// "Next: …" legend under the now-playing title
 // -----------------------------------------------------------------------------
 .up-next-legend {
   display: inline-flex;
   align-items: baseline;
   gap: calc(var(--spacing) * 1);
-  max-width: 14rem;
+  max-width: 100%;
   font-size: var(--text-sm);
   color: var(--surface-text-muted);
-
-  @media (max-width: 640px) {
-    // The header actions wrap on phones; give the legend its own line
-    // and the full width so long names stay readable.
-    flex-basis: 100%;
-    max-width: none;
-  }
 }
 .up-next-legend__label {
   flex: none;

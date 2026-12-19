@@ -28,8 +28,9 @@
       </p>
     </div>
     <div class="page-header-bar__actions">
-      {% comment %} hx-post: skipping repaints the banner and the
-         Next legend in place instead of reloading the page. {% endcomment %}
+      {% comment %} hx-post: skipping repaints the banner (and the
+         Next legend it carries) in place instead of reloading the
+         page. {% endcomment %}
       <form method="post" action="{% url 'anthias_app:assets_control' command='previous' %}"
             hx-post="{% url 'anthias_app:assets_control' command='previous' %}"
             hx-target="#asset-table" hx-swap="outerHTML" class="inline m-0">
@@ -46,7 +47,6 @@
           <i class="ti ti-player-skip-forward"></i><span class="hidden md:inline">Next</span>
         </button>
       </form>
-      {% include "_up_next_legend.html" %}
       <button type="button" id="add-asset-button" class="app-btn app-btn-primary app-btn-pill" @click="openAdd()">
         <i class="ti ti-plus"></i><span>Add Asset</span>
       </button>
