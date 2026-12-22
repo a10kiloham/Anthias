@@ -1,7 +1,7 @@
 {% extends "_layout.html" %}
 {% load static %}
 
-{% block title %}{% if player_name %}{{ player_name }} · {% endif %}Schedule Overview{% endblock %}
+{% block title %}{% if player_name %}{{ player_name }} · {% endif %}Live Overview and Asset Management{% endblock %}
 
 {% block extra_head %}
 <script src="{% static 'dist/js/home.js' %}" defer></script>
@@ -22,7 +22,7 @@
   @drop.window="onPageDrop($event)">
   <div class="page-header-bar">
     <div class="page-header-bar__title">
-      <h1 class="page-header">Schedule Overview</h1>
+      <h1 class="page-header">Live Overview and Asset Management</h1>
       <p class="page-header-bar__lede">
         {% if player_name %}<strong>{{ player_name }}</strong> · {% endif %}Manage what plays on this screen.
       </p>

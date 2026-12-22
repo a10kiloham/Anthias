@@ -1,4 +1,4 @@
-// Home page (Schedule Overview) client logic. Loaded by home.html as
+// Home page (Live Overview and Asset Management) client logic. Loaded by home.html as
 // a deferred bundle alongside vendor.js, so window.flatpickr is
 // guaranteed to exist by the time `requestAnimationFrame` fires the
 // modal binding callback.
@@ -916,7 +916,7 @@ function homeApp(): HomeAppData {
     },
 
     // --- Page-wide drag and drop --------------------------------------
-    // Dropping a file anywhere on the Schedule Overview uploads it.
+    // Dropping a file anywhere on the home page uploads it.
     // Only the dropzone inside the Add-asset modal used to take drops,
     // so the gesture everybody actually tries first — drag a video
     // straight onto the asset list — hit the browser's own default and

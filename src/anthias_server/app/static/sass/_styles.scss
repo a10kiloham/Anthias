@@ -468,8 +468,12 @@ label { text-align: left; }
         align-self: center;
         &::before { text-align: right; }
       }
+      // Actions own their row. Left in column 1, the five icon
+      // buttons pinned that column's width, so an open duration editor
+      // in column 2 pushed the whole table past the card.
+      td:last-child { grid-column: 1 / -1; }
 
-      .action-group { justify-content: flex-end; }
+      .action-group { justify-content: flex-start; }
     }
 
     tbody tr:hover td { background: transparent; }
@@ -496,7 +500,7 @@ label { text-align: left; }
 // card entirely and drew on the page background.
 .asset-actions-col {
   width: calc(
-    4 * var(--btn-icon-size) + 3 * var(--action-group-gap) +
+    5 * var(--btn-icon-size) + 4 * var(--action-group-gap) +
       var(--spacing) * 6
   );
 }
@@ -672,6 +676,7 @@ label { text-align: left; }
 // -----------------------------------------------------------------------------
 .inline-edit {
   display: inline-flex;
+  align-items: center;
   min-width: 0;
   max-width: 100%;
   margin: 0;
@@ -679,18 +684,20 @@ label { text-align: left; }
 .inline-edit__value {
   display: inline-flex;
   align-items: center;
-  gap: calc(var(--spacing) * 1);
+  gap: calc(var(--spacing) * 1.5);
   min-width: 0;
   max-width: 100%;
+  min-height: 2.25rem;
   margin: 0;
-  padding: 2px calc(var(--spacing) * 1.5);
-  border: 0;
-  border-radius: var(--radius-sm);
+  padding: 0.25rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: text;
+  transition: background var(--t-fast), border-color var(--t-fast);
 
   > span {
     overflow: hidden;
@@ -701,6 +708,7 @@ label { text-align: left; }
   &:hover,
   &:focus-visible {
     background: var(--surface-scrim-8);
+    border-color: var(--surface-divider);
   }
   &:focus-visible {
     outline: 2px solid var(--color-accent);
@@ -709,7 +717,7 @@ label { text-align: left; }
 }
 .inline-edit__hint {
   flex: none;
-  font-size: 0.7rem;
+  font-size: 0.875rem;
   opacity: 0;
   color: var(--surface-text-muted);
   transition: opacity var(--t-fast);
@@ -722,33 +730,122 @@ label { text-align: left; }
 // click-to-edit is discoverable at all.
 @media (hover: none) {
   .inline-edit__hint {
-    opacity: 0.5;
+    opacity: 0.6;
+  }
+}
+
+// Numbers read at a glance: full body size and semibold. The resting
+// value sits on a faint chip so it reads as something to click, not
+// plain text. (No tabular-nums: this font's tabular 1 grows a foot and
+// "1×" reads like "l×".)
+.inline-edit--duration,
+.inline-edit--loops {
+  .inline-edit__value {
+    font-size: 1rem;
+    font-weight: 600;
+    background: var(--surface-scrim-5);
+  }
+}
+
+// The open editor: one bordered field holding a borderless input and
+// its unit, so the unit never steals the digits' room.
+.inline-edit__field {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 1);
+  min-height: 2.25rem;
+  padding: 0 0.625rem;
+  border: 1px solid var(--color-control-edge);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-fg);
+
+  &:focus-within {
+    border-color: var(--color-link);
+    box-shadow: var(--focus-ring);
   }
 }
 .inline-edit__input {
-  width: 6.5rem;
-  padding: 2px calc(var(--spacing) * 1.5);
-  font-size: var(--text-sm);
+  min-width: 0;
+  padding: 0.25rem 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.4;
+
+  // The surrounding field draws the focus ring; the forms plugin's
+  // own ring on the input would draw a second box inside it.
+  &:focus,
+  &:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
 }
-.inline-edit__input[type='text'] {
-  width: 100%;
-  min-width: 10rem;
+.inline-edit__input[type='number'] {
+  font-weight: 600;
+  text-align: right;
+  // The browser's spin arrows took most of a narrow box and clipped
+  // the digits; typing (and the phone's numeric keypad) is the input.
+  appearance: textfield;
+  -moz-appearance: textfield;
+
+  &::-webkit-inner-spin-button,
+  &::-webkit-outer-spin-button {
+    appearance: none;
+    margin: 0;
+  }
+}
+// Widths fit the largest value each field takes: durations up to five
+// digits of seconds, loops up to LOOPS_MAX (three digits).
+.inline-edit--duration .inline-edit__input {
+  width: 3.75rem;
+}
+.inline-edit--loops .inline-edit__input {
+  width: 2.5rem;
+}
+.inline-edit__unit {
+  flex: none;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-fg-muted);
+}
+.inline-edit--name {
+  .inline-edit__field {
+    width: 100%;
+  }
+  .inline-edit__input {
+    width: 100%;
+    min-width: 10rem;
+  }
 }
 // The name editor grows with its cell.
 .asset-cell-name__primary .inline-edit {
   flex: 1 1 auto;
 }
-// A per-slot override (differs from the asset's default) is tinted so
-// the operator can see which slots were customised.
+// A per-slot override (differs from the asset's default) is a filled
+// accent chip so customised slots stand out. Accent is a fill colour
+// with its own ink: as bare text it vanished on the light Playlists
+// page.
 td.is-overridden .inline-edit__value,
 .is-overridden .inline-edit__value {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
+  background: var(--color-accent);
   font-weight: 600;
+
+  &:hover,
+  &:focus-visible {
+    background: var(--color-accent-strong);
+    border-color: transparent;
+  }
+  .inline-edit__hint {
+    color: inherit;
+  }
 }
 .playlist-items__timing {
   flex: none;
   display: inline-flex;
-  font-size: var(--text-sm);
   color: var(--surface-text-muted);
 }
 

@@ -326,7 +326,7 @@ def test_home_page_renders(reset_assets: None, page: Page) -> None:
     """Sanity: home loads, the homeApp x-data root mounts, no 5xx."""
     page.goto(BASE_URL)
     expect(
-        page.get_by_role('heading', name='Schedule Overview')
+        page.get_by_role('heading', name='Live Overview and Asset Management')
     ).to_be_visible()
     page.wait_for_function(
         '() => {'
@@ -358,7 +358,7 @@ def test_no_console_errors_on_load(reset_assets: None, page: Page) -> None:
     )
     page.goto(BASE_URL)
     expect(
-        page.get_by_role('heading', name='Schedule Overview')
+        page.get_by_role('heading', name='Live Overview and Asset Management')
     ).to_be_visible()
     assert errors == [], f'unexpected console errors: {errors!r}'
 
@@ -375,7 +375,7 @@ def test_alpine_click_handlers_fire_on_production_bundle(
     minification only, this test must pass."""
     page.goto(BASE_URL)
     expect(
-        page.get_by_role('heading', name='Schedule Overview')
+        page.get_by_role('heading', name='Live Overview and Asset Management')
     ).to_be_visible()
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
@@ -402,7 +402,7 @@ def test_home_renders_with_full_schedule(
 
     page.goto(BASE_URL)
     expect(
-        page.get_by_role('heading', name='Schedule Overview')
+        page.get_by_role('heading', name='Live Overview and Asset Management')
     ).to_be_visible()
 
     rows = page.locator('tr[data-asset-id]')
@@ -488,7 +488,7 @@ def test_add_asset_modal_layers_over_full_schedule(
 
     page.goto(BASE_URL)
     expect(
-        page.get_by_role('heading', name='Schedule Overview')
+        page.get_by_role('heading', name='Live Overview and Asset Management')
     ).to_be_visible()
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
@@ -572,7 +572,7 @@ def test_add_asset_modal_layers_over_full_schedule(
 def test_empty_state_when_no_assets(reset_assets: None, page: Page) -> None:
     page.goto(BASE_URL)
     expect(
-        page.get_by_role('heading', name='Schedule Overview')
+        page.get_by_role('heading', name='Live Overview and Asset Management')
     ).to_be_visible()
     expect(page.locator('tr[data-asset-id]')).to_have_count(0)
 
@@ -612,6 +612,33 @@ def test_asset_row_shows_humanised_duration(
     Asset.objects.create(**{**asset_active, 'duration': 125})
     page.goto(BASE_URL)
     expect(page.get_by_text('2m 5s')).to_be_visible()
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_inline_loops_editor_takes_typing_on_first_click(
+    reset_assets: None, page: Page
+) -> None:
+    """One click opens the loops box with the cursor in it: typing
+    and Enter save without a second click into the field."""
+    asset = Asset.objects.create(**asset_active)
+    page.goto(BASE_URL)
+    cell = page.locator(
+        f'tr[data-asset-id="{asset.asset_id}"] td[data-label="Loops"]'
+    )
+    cell.locator('.inline-edit__value').click()
+    field = cell.locator('input[name="loops"]')
+    expect(field).to_be_focused()
+    page.keyboard.type('3')
+    page.keyboard.press('Enter')
+    expect(
+        page.locator(
+            f'tr[data-asset-id="{asset.asset_id}"] '
+            'td[data-label="Loops"] .inline-edit__value'
+        )
+    ).to_have_text('3×')
+    asset.refresh_from_db()
+    assert (asset.metadata or {}).get('loops') == 3
 
 
 # ---------------------------------------------------------------------------
@@ -1871,7 +1898,7 @@ def test_navbar_links_navigate(reset_assets: None, page: Page) -> None:
     # link's accessible name.
     page.get_by_role('link', name='Schedule').click()
     expect(
-        page.get_by_role('heading', name='Schedule Overview')
+        page.get_by_role('heading', name='Live Overview and Asset Management')
     ).to_be_visible()
 
 
@@ -2169,7 +2196,9 @@ def test_skip_buttons_publish_correct_command(
 
         page.goto(BASE_URL)
         expect(
-            page.get_by_role('heading', name='Schedule Overview')
+            page.get_by_role(
+                'heading', name='Live Overview and Asset Management'
+            )
         ).to_be_visible()
         _disable_asset_poll(page)
 
@@ -2177,7 +2206,9 @@ def test_skip_buttons_publish_correct_command(
         expect(btn).to_be_visible()
         btn.click()
         expect(
-            page.get_by_role('heading', name='Schedule Overview')
+            page.get_by_role(
+                'heading', name='Live Overview and Asset Management'
+            )
         ).to_be_visible()
 
         seen: list[str] = []

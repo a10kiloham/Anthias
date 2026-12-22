@@ -371,7 +371,7 @@ def import_content(request: HttpRequest, provider: str) -> HttpResponse:
     )
 
 
-# --- /home (Schedule Overview) ----------------------------------------------
+# --- /home (Live Overview and Asset Management) ----------------------------
 
 
 @authorized

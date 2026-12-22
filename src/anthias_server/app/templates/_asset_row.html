@@ -84,17 +84,17 @@
      server clamps again. {% endcomment %}
   {% if nest.item %}
   <td data-label="Duration" class="{% if nest.item.duration is not None %}is-overridden{% endif %}">
-    {% include "_inline_edit.html" with url=item_url field='duration' value=nest.item.effective_duration display=nest.item.effective_duration|humanize_duration kind='number' min=0 max=asset.natural_duration_s label='Seconds this slot plays' title='Click to edit this slot’s play time' schedule=1 %}
+    {% include "_inline_edit.html" with url=item_url field='duration' unit='sec' value=nest.item.effective_duration display=nest.item.effective_duration|humanize_duration kind='number' min=0 max=asset.natural_duration_s label='Seconds this slot plays' title='Click to edit this slot’s play time' schedule=1 %}
   </td>
   <td data-label="Loops" class="{% if nest.item.loops is not None %}is-overridden{% endif %}">
-    {% include "_inline_edit.html" with url=item_url field='loops' value=nest.item.effective_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row for this slot' title='Click to edit how many times this slot plays in a row' schedule=1 %}
+    {% include "_inline_edit.html" with url=item_url field='loops' unit='×' value=nest.item.effective_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row for this slot' title='Click to edit how many times this slot plays in a row' schedule=1 %}
   </td>
   {% else %}
   <td data-label="Duration">
-    {% include "_inline_edit.html" with url=inline_url field='duration' value=asset.duration|default:0 display=asset.duration|humanize_duration kind='number' min=0 max=asset.natural_duration_s label='Seconds on screen' title='Click to edit the time on screen' schedule=1 %}
+    {% include "_inline_edit.html" with url=inline_url field='duration' unit='sec' value=asset.duration|default:0 display=asset.duration|humanize_duration kind='number' min=0 max=asset.natural_duration_s label='Seconds on screen' title='Click to edit the time on screen' schedule=1 %}
   </td>
   <td data-label="Loops">
-    {% include "_inline_edit.html" with url=inline_url field='loops' value=asset|asset_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row' title='Click to edit how many times this plays in a row' schedule=1 %}
+    {% include "_inline_edit.html" with url=inline_url field='loops' unit='×' value=asset|asset_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row' title='Click to edit how many times this plays in a row' schedule=1 %}
   </td>
   {% endif %}
   <td data-label="Enabled">

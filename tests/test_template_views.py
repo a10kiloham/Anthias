@@ -62,7 +62,7 @@ def test_home_renders(client: Client, asset: Asset) -> None:
     response = client.get(reverse('anthias_app:home'))
     assert response.status_code == 200
     body = response.content.decode()
-    assert 'Schedule Overview' in body
+    assert 'Live Overview and Asset Management' in body
     assert (asset.name or '') in body
 
 
@@ -6174,6 +6174,31 @@ def test_rows_carry_inline_editors(client: Client, asset: Asset) -> None:
     assert f'/assets/{asset.asset_id}/inline/' in body
     assert 'name="duration"' in body
     assert 'name="loops"' in body
+
+
+@pytest.mark.django_db
+def test_inline_editor_toggles_with_hidden_not_x_show(
+    client: Client, asset: Asset
+) -> None:
+    """x-show reveals a frame after $nextTick, so the editor's focus()
+    would hit a hidden input; both halves must toggle via :hidden.
+    The number editors carry a per-field width class and a unit."""
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    editors = body.split('<form class="inline-edit ')[1:]
+    assert editors
+    for form in editors:
+        form = form.split('</form>', 1)[0]
+        assert 'x-show' not in form
+        assert ':hidden="editing"' in form
+        assert ':hidden="!editing" hidden' in form
+    assert 'inline-edit--duration' in body
+    assert 'inline-edit--loops' in body
+    assert (
+        '<span class="inline-edit__unit" aria-hidden="true">sec</span>' in body
+    )
+    assert (
+        '<span class="inline-edit__unit" aria-hidden="true">×</span>' in body
+    )
 
 
 @pytest.mark.django_db

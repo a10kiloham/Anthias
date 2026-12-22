@@ -221,10 +221,10 @@
            matches the asset's own is inherited, an override shows
            tinted. Videos cap at 1× their own length. {% endcomment %}
         <span class="playlist-items__timing{% if entry.item.duration is not None %} is-overridden{% endif %}">
-          {% include "_inline_edit.html" with url=item_url field='duration' value=entry.item.effective_duration display=entry.item.effective_duration|humanize_duration kind='number' min=0 max=entry.asset.natural_duration_s label='Seconds this slot plays' title='Click to edit this slot’s play time' target='#playlist-tree' %}
+          {% include "_inline_edit.html" with url=item_url field='duration' unit='sec' value=entry.item.effective_duration display=entry.item.effective_duration|humanize_duration kind='number' min=0 max=entry.asset.natural_duration_s label='Seconds this slot plays' title='Click to edit this slot’s play time' target='#playlist-tree' %}
         </span>
         <span class="playlist-items__timing{% if entry.item.loops is not None %} is-overridden{% endif %}">
-          {% include "_inline_edit.html" with url=item_url field='loops' value=entry.item.effective_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row for this slot' title='Click to edit how many times this slot plays in a row' target='#playlist-tree' %}
+          {% include "_inline_edit.html" with url=item_url field='loops' unit='×' value=entry.item.effective_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row for this slot' title='Click to edit how many times this slot plays in a row' target='#playlist-tree' %}
         </span>
         <span class="playlist-items__actions">
           {% comment %} The preview and edit dialogs live on the
