@@ -141,7 +141,10 @@ against it; the others do not say. This page allows one.
   (`playlist_eval.shuffles`, `helpers.set_shuffle`). That setting used
   to mix every slot of every playlist together; it now shuffles the
   rows of Enabled and keeps each playlist whole. With no playlists in
-  Enabled the result is the same as before.
+  Enabled the result is the same as before. Migration 0019 switches
+  every playlist's own shuffle on where the device setting is on, so
+  a screen that was shuffling does not start playing its playlists in
+  listed order.
 - The order comes from `playlist_eval.play_order(occurrences, seed)`:
   rows of a shuffled list are ranked by a hash of seed and row id. The
   viewer keeps one seed per pass, so a rebuild in the middle of a pass

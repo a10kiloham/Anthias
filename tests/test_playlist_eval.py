@@ -818,3 +818,30 @@ def test_previous_at_the_end_of_a_pass_does_not_draw_a_new_order() -> None:
     assert back is not None
     assert back['occurrence_id'] == order[-1]
     assert [a['occurrence_id'] for a in scheduler.assets] == order
+
+
+@pytest.mark.django_db
+def test_upgrade_keeps_a_shuffled_screen_shuffled() -> None:
+    """The device setting used to mix every slot of every playlist.
+    Now it shuffles Enabled's rows only, so on a screen that had it on
+    the upgrade switches each playlist's own shuffle on too; a screen
+    that had it off is left alone."""
+    from importlib import import_module
+
+    from django.apps import apps
+
+    migration = import_module(
+        'anthias_server.app.migrations.0019_keep_playlists_shuffled'
+    )
+    menus = _make_playlist('Menus')
+    _add(get_default_playlist(), child=menus)
+
+    migration.forwards(apps, None)
+    menus.refresh_from_db()
+    assert menus.shuffle is False
+
+    settings['shuffle_playlist'] = True
+    migration.forwards(apps, None)
+    menus.refresh_from_db()
+    assert menus.shuffle is True
+    assert get_default_playlist().shuffle is False
