@@ -701,3 +701,173 @@ def test_peek_next_asset_empty_playlist_is_none(
     restore_shuffle_setting: None,
 ) -> None:
     assert Scheduler().peek_next_asset() is None
+
+
+# ---------------------------------------------------------------------------
+# current_occurrence_id: which slot is on screen, for the Playing tab.
+
+
+X_ID = str(ASSET_X['asset_id'])
+Y_ID = str(ASSET_Y['asset_id'])
+
+
+def _default_slot(asset_id: str) -> str:
+    """The occurrence id of the asset's one slot in the Default
+    playlist: for a top-level slot, the PlaylistItem's own id."""
+    from anthias_server.app.models import PlaylistItem
+
+    return str(PlaylistItem.objects.get(asset_id=asset_id).id)
+
+
+@pytest.mark.django_db
+def test_scheduler_starts_with_no_current_occurrence(
+    restore_shuffle_setting: None,
+) -> None:
+    _create_assets([ASSET_X, ASSET_Y])
+    scheduler = Scheduler()
+
+    assert scheduler.current_asset_id is None
+    assert scheduler.current_occurrence_id is None
+
+
+@pytest.mark.django_db
+def test_get_next_asset_sets_current_occurrence_id(
+    restore_shuffle_setting: None,
+) -> None:
+    """Each asset played from the playlist records its slot next to
+    its asset id, and the two move together."""
+    _create_assets([ASSET_X, ASSET_Y])
+    scheduler = Scheduler()
+
+    first = scheduler.get_next_asset()
+    assert first is not None
+    assert scheduler.current_asset_id == Y_ID
+    assert scheduler.current_occurrence_id == first['occurrence_id']
+    assert scheduler.current_occurrence_id == _default_slot(Y_ID)
+
+    second = scheduler.get_next_asset()
+    assert second is not None
+    assert scheduler.current_asset_id == X_ID
+    assert scheduler.current_occurrence_id == _default_slot(X_ID)
+
+
+@pytest.mark.django_db
+def test_current_occurrence_id_tells_two_slots_of_one_asset_apart(
+    restore_shuffle_setting: None,
+) -> None:
+    """The reason the slot is tracked at all: with Y, X, Y in the
+    sequence, current_asset_id is the same for the first and third
+    item and only the occurrence id says which one is on screen."""
+    from anthias_server.app.models import PlaylistItem, get_default_playlist
+
+    _create_assets([ASSET_X, ASSET_Y])
+    first = _default_slot(Y_ID)
+    again = PlaylistItem.objects.create(
+        playlist=get_default_playlist(),
+        asset_id=Y_ID,
+        position=5,
+    )
+    scheduler = Scheduler()
+
+    played = []
+    for _ in range(3):
+        scheduler.get_next_asset()
+        played.append(
+            (scheduler.current_asset_id, scheduler.current_occurrence_id)
+        )
+
+    assert played == [
+        (Y_ID, first),
+        (X_ID, _default_slot(X_ID)),
+        (Y_ID, str(again.id)),
+    ]
+
+
+@pytest.mark.django_db
+def test_current_occurrence_id_is_the_path_through_nested_playlists(
+    restore_shuffle_setting: None,
+) -> None:
+    """Inside a playlist the id is the chain of slots from the root
+    down, which is what lets the Playing tab outline the playlist
+    rows above the asset too."""
+    from anthias_server.app.models import (
+        Playlist,
+        PlaylistItem,
+        get_default_playlist,
+    )
+
+    _create_assets([ASSET_X])
+    PlaylistItem.objects.filter(asset_id=X_ID).delete()
+    playlist = Playlist.objects.create(name='Lunch')
+    outer = PlaylistItem.objects.create(
+        playlist=get_default_playlist(), child_playlist=playlist, position=0
+    )
+    inner = PlaylistItem.objects.create(
+        playlist=playlist, asset_id=X_ID, position=0
+    )
+    scheduler = Scheduler()
+
+    scheduler.get_next_asset()
+
+    assert scheduler.current_asset_id == X_ID
+    assert scheduler.current_occurrence_id == f'{outer.id}/{inner.id}'
+
+
+@pytest.mark.django_db
+def test_current_occurrence_id_is_none_after_an_operator_jump(
+    restore_shuffle_setting: None,
+) -> None:
+    """An asset the operator jumped to is fetched by id, not played
+    from a slot, so there is no slot to report — and the one from the
+    item before must not linger. The playlist picks up again after."""
+    _create_assets([ASSET_X, ASSET_Y])
+    scheduler = Scheduler()
+    scheduler.get_next_asset()
+    assert scheduler.current_occurrence_id == _default_slot(Y_ID)
+
+    scheduler.extra_asset = Y_ID
+    jumped = scheduler.get_next_asset()
+
+    assert jumped is not None
+    assert scheduler.current_asset_id == Y_ID
+    assert scheduler.current_occurrence_id is None
+    assert scheduler.extra_asset is None
+
+    scheduler.get_next_asset()
+    assert scheduler.current_asset_id == X_ID
+    assert scheduler.current_occurrence_id == _default_slot(X_ID)
+
+
+@pytest.mark.django_db
+def test_jump_queued_from_the_playlist_reports_its_slot(
+    restore_shuffle_setting: None,
+) -> None:
+    """A jump the viewer queued itself (touch to start) is taken from
+    the active playlist when it plays, so it does have a slot."""
+    _create_assets([ASSET_X, ASSET_Y])
+    scheduler = Scheduler()
+    scheduler.extra_asset = X_ID
+    scheduler.extra_asset_from_playlist = True
+
+    shown = scheduler.get_next_asset()
+
+    assert shown is not None
+    assert scheduler.current_asset_id == X_ID
+    assert scheduler.current_occurrence_id == _default_slot(X_ID)
+
+
+@pytest.mark.django_db
+def test_current_occurrence_id_clears_when_nothing_is_left_to_play(
+    restore_shuffle_setting: None,
+) -> None:
+    _create_assets([ASSET_X])
+    scheduler = Scheduler()
+    scheduler.get_next_asset()
+    assert scheduler.current_occurrence_id == _default_slot(X_ID)
+
+    Asset.objects.filter(asset_id=X_ID).update(is_enabled=False)
+    scheduler.update_playlist()
+
+    assert scheduler.get_next_asset() is None
+    assert scheduler.current_asset_id is None
+    assert scheduler.current_occurrence_id is None

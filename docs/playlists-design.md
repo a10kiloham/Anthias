@@ -1,5 +1,11 @@
 # Design: playlists as first-class items
 
+> **Web UI superseded (2026-12-27).** The Schedule and Playlists pages
+> described below were replaced by the Playing and Assets tabs. The data
+> model and the evaluator here still hold; for how the tabs map onto
+> them (Enabled is the Default playlist, an asset is enabled by holding a
+> slot) see `docs/superpowers/specs/2026-12-27-playing-assets-redesign.md`.
+
 Implementation companion to `playlists-feasibility.md`. That document
 establishes feasibility, blast radius, and phasing; this one records the
 decisions taken for the implementation.

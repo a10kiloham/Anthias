@@ -1,160 +1,129 @@
 {% load asset_filters %}
-{% comment %} Asset table partial. The wrapper carries id="asset-table"
-   and the hx-get / hx-trigger pair that drive both the 5 s background
-   poll and the refresh-assets event triggered after every write —
-   every endpoint that returns this partial uses hx-swap="outerHTML",
-   so the swap replaces the wrapper with itself and polling survives.
+{% comment %} The Assets tab's three tables: Enabled, Playlists and All
+   assets. The wrapper keeps id="asset-table" and the hx-get /
+   hx-trigger pair for the background poll and the refresh-assets
+   event; every write endpoint answers with this partial and swaps it
+   with hx-swap="outerHTML", so polling survives the swap.
+
+   Every row, in all three tables, is an li.playlist-row with the same
+   parts in the same order (grip, tickbox, picture, name, duration,
+   loops, actions). board.ts reads the data- attributes to run the one
+   drag-and-drop, the selection and the bulk bar:
+
+     ul[data-playlist-id]     a list slots can be dropped into
+     ul[data-list=library]    the library (a slot dropped here is removed)
+     ul[data-list=playlists]  the top-level playlists (a sub-playlist
+                              dropped here becomes top-level)
+     li[data-item-id]         a slot (data-kind asset | playlist)
+     li[data-asset-id][data-kind=library]   a library row
 {% endcomment %}
 <div
   id="asset-table"
   hx-get="{% url 'anthias_app:assets_table' %}"
-  hx-trigger="every 5s [window.homeTableIdle()], refresh-assets from:body"
+  hx-trigger="every 10s [window.assetBoardIdle()], refresh-assets from:body"
   hx-swap="outerHTML"
-  data-order-url="{% url 'anthias_app:assets_order' %}"
+  data-items-url="{% url 'anthias_app:playlist_items_action' %}"
+  data-library-order-url="{% url 'anthias_app:assets_library_order' %}"
+  data-enabled-id="{{ default_playlist.playlist_id }}"
   class="flex flex-col gap-4"
 >
-  {% comment %} Republish the on-screen asset ids to the homeApp Alpine
-     scope after every swap (x-init re-fires when this element is
-     re-inserted). Drives the bulk select-all state + prunes a
-     selection of rows that have since disappeared. {% endcomment %}
-  <div x-init="syncVisibleIds({{ active_assets|asset_ids }}, {{ inactive_assets|asset_ids }}); syncPlaylistScope({{ playlist_scope|json_attr }})" hidden></div>
+  {% comment %} Republish the lists a slot can go to after every swap
+     (x-init re-fires when this element is re-inserted): the bulk bar
+     sits outside the swapped partial and offers them. {% endcomment %}
+  <div x-init="syncTargets({{ playlist_options|json_attr }})" hidden></div>
 
-  {% if now_playing %}
-  {% comment %} Now-playing banner. Lives inside the #asset-table
-     partial so the 5 s poll keeps it fresh. The thumb carries
-     hx-preserve with an id keyed on the asset — htmx keeps the same
-     DOM node across swaps, so the <img>/<video> isn't refetched
-     every poll; when the on-screen asset changes the id changes and
-     a fresh element (and fetch) replaces it. {% endcomment %}
-  <section class="surface surface--active now-playing-card" aria-label="Now playing">
-    <span class="now-playing-card__thumb" id="now-playing-thumb-{{ now_playing.asset_id }}" hx-preserve>
-      {% if now_playing.mimetype == 'image' %}
-      <img src="{% url 'anthias_app:assets_preview' asset_id=now_playing.asset_id %}" alt="">
-      {% elif now_playing.mimetype == 'video' %}
-      <video src="{% url 'anthias_app:assets_preview' asset_id=now_playing.asset_id %}" muted preload="metadata" disablepictureinpicture playsinline tabindex="-1"></video>
-      {% elif now_playing.mimetype == 'streaming' %}
-      {% comment %} The persisted row thumbnail is the stream's last
-         grabbed frame — the closest thing to what the screen shows
-         without opening a second camera session per browser. {% endcomment %}
-      <i class="ti ti-broadcast"></i>
-      {% if now_playing.metadata.thumb_at %}
-      <img src="{% url 'anthias_app:assets_thumbnail' asset_id=now_playing.asset_id %}?v={{ now_playing.metadata.thumb_at }}" alt="" onerror="this.remove()">
-      {% endif %}
+  <section id="enabled-section" class="surface surface--active board-section" aria-labelledby="enabled-title">
+    <header class="surface__header board-head" data-drop-into="{{ default_playlist.playlist_id }}">
+      <div class="surface__header-left">
+        {% if enabled_entries %}
+        <input type="checkbox" class="app-check-input playlist-check" data-select-all="enabled"
+               title="Select everything in Enabled" aria-label="Select everything in Enabled">
+        {% endif %}
+        <h2 id="enabled-title"><i class="ti ti-player-play mr-2" aria-hidden="true"></i>Enabled</h2>
+        <span class="board-head__hint">Plays on the screen, top to bottom.</span>
+      </div>
+      <span class="surface__count">{{ enabled_entries|length }} item{{ enabled_entries|length|pluralize }}{% if enabled_seconds %} · {{ enabled_seconds|humanize_duration }}{% endif %}</span>
+    </header>
+    <ul class="playlist-items board-list" data-playlist-id="{{ default_playlist.playlist_id }}" data-list="enabled">
+      {% for entry in enabled_entries %}
+      {% if entry.asset %}
+      {% include "_slot_row.html" with entry=entry where='Enabled' %}
       {% else %}
-      <i class="ti ti-world"></i>
+      {% include "_playlist_ref_row.html" with entry=entry %}
       {% endif %}
-    </span>
-    <span class="now-playing-card__meta">
-      <span class="now-playing-card__label"><span class="now-playing-card__dot" aria-hidden="true"></span>Now playing</span>
-      <span class="now-playing-card__name" title="{{ now_playing.name|default:now_playing.uri }}">{{ now_playing.name|default:now_playing.uri }}</span>
-      {% include "_up_next_legend.html" %}
-    </span>
-  </section>
-  {% endif %}
-
-  <section id="active-assets-section" class="surface surface--active">
-    <header class="surface__header">
-      <div class="surface__header-left">
-        {% if active_rows %}
-        <label class="asset-select asset-select--all" title="Select all enabled">
-          <input type="checkbox" class="app-check-input"
-            :checked="sectionAllSelected('active')"
-            @change="toggleSection('active', $event.target.checked)"
-            x-effect="$el.indeterminate = sectionSomeSelected('active')"
-            aria-label="Select everything that is enabled">
-        </label>
-        {% endif %}
-        <h2><i class="ti ti-toggle-right mr-2"></i>Enabled</h2>
-      </div>
-      <span class="surface__count">{{ active_rows|length }} item{{ active_rows|length|pluralize }}</span>
-    </header>
-
-    {% if active_rows %}
-    <table class="asset-table">
-      <thead>
-        <tr>
-          <th scope="col" class="asset-select-col"><span class="sr-only">Select</span></th>
-          <th scope="col">Name</th>
-          <th scope="col" style="width: 20%">Status</th>
-          <th scope="col" style="width: 8.75rem">Duration</th>
-          <th scope="col" style="width: 6.5rem">Loops</th>
-          <th scope="col" style="width: 8%">Enabled</th>
-          <th scope="col" class="asset-actions-col text-right">Actions</th>
-        </tr>
-      </thead>
-      <tbody id="active-rows">
-        {% for row in active_rows %}
-        {% if row.kind == 'playlist' %}
-        {% include "_playlist_row.html" with row=row is_active=True %}
-        {% for child in row.children %}
-        {% if child.kind == 'playlist' %}
-        {% include "_playlist_row.html" with row=child nest=child is_active=True %}
-        {% else %}
-        {% include "_asset_row.html" with asset=child.asset nest=child is_active=True %}
-        {% endif %}
-        {% endfor %}
-        {% else %}
-        {% include "_asset_row.html" with asset=row.asset is_active=True %}
-        {% endif %}
-        {% endfor %}
-      </tbody>
-    </table>
-    {% else %}
-    {% include "_empty_assets.html" with is_active=True %}
-    {% endif %}
+      {% empty %}
+      <li class="playlist-items__empty board-empty">
+        <i class="ti ti-arrow-down" aria-hidden="true"></i>
+        Nothing is enabled. Drag an asset or a playlist up here, or press <strong>+</strong> on a row under All assets.
+      </li>
+      {% endfor %}
+    </ul>
   </section>
 
-  <section id="inactive-assets-section" class="surface">
-    <header class="surface__header">
+  <section id="playlists" class="surface board-section" aria-labelledby="playlists-title">
+    <header class="surface__header board-head" data-drop-zone="playlists">
       <div class="surface__header-left">
-        {% if inactive_rows %}
-        <label class="asset-select asset-select--all" title="Select all inactive">
-          <input type="checkbox" class="app-check-input"
-            :checked="sectionAllSelected('inactive')"
-            @change="toggleSection('inactive', $event.target.checked)"
-            x-effect="$el.indeterminate = sectionSomeSelected('inactive')"
-            aria-label="Select everything that is inactive">
-        </label>
-        {% endif %}
-        <h2><i class="ti ti-player-pause mr-2"></i>Inactive</h2>
+        <h2 id="playlists-title"><i class="ti ti-playlist mr-2" aria-hidden="true"></i>Playlists</h2>
+        <span class="board-head__hint">Groups you can reuse. Switch one on, or drag it into Enabled, to play it.</span>
       </div>
-      <span class="surface__count">{{ inactive_rows|length }} item{{ inactive_rows|length|pluralize }}</span>
+      <form
+        method="post"
+        action="{% url 'anthias_app:playlists_create' %}"
+        hx-post="{% url 'anthias_app:playlists_create' %}"
+        hx-target="#asset-table"
+        hx-swap="outerHTML"
+        class="board-create m-0"
+        id="playlist-create-form"
+      >
+        {% csrf_token %}
+        <input type="text" class="app-input" name="name" placeholder="New playlist name"
+               aria-label="New playlist name" required>
+        <button type="submit" class="app-btn app-btn-light app-btn-pill">
+          <i class="ti ti-plus" aria-hidden="true"></i><span>Create</span>
+        </button>
+      </form>
     </header>
+    <ul class="playlist-items board-list board-list--cards" data-list="playlists" data-drop-zone="playlists">
+      {% for node in playlist_cards %}
+      <li class="playlist-row playlist-row--playlist playlist-row--card"
+          id="playlist-{{ node.playlist.playlist_id }}"
+          data-item-id="{{ node.item.id }}" data-kind="playlist" data-card="true">
+        {% include "_playlist_card.html" with node=node item=node.item top=True %}
+      </li>
+      {% empty %}
+      <li class="playlist-items__empty board-empty">
+        No playlists yet. A playlist is a group of assets that plays as one row of Enabled.
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
 
-    {% if inactive_rows %}
-    <table class="asset-table">
-      <thead>
-        <tr>
-          <th scope="col" class="asset-select-col"><span class="sr-only">Select</span></th>
-          <th scope="col">Name</th>
-          <th scope="col" style="width: 20%">Status</th>
-          <th scope="col" style="width: 8.75rem">Duration</th>
-          <th scope="col" style="width: 6.5rem">Loops</th>
-          <th scope="col" style="width: 8%">Enabled</th>
-          <th scope="col" class="asset-actions-col text-right">Actions</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for row in inactive_rows %}
-        {% if row.kind == 'playlist' %}
-        {% include "_playlist_row.html" with row=row is_active=False %}
-        {% for child in row.children %}
-        {% if child.kind == 'playlist' %}
-        {% include "_playlist_row.html" with row=child nest=child is_active=False %}
-        {% else %}
-        {% include "_asset_row.html" with asset=child.asset nest=child is_active=False %}
+  <section id="library-section" class="surface board-section" aria-labelledby="library-title">
+    <header class="surface__header board-head" data-drop-zone="library">
+      <div class="surface__header-left">
+        {% if library %}
+        <input type="checkbox" class="app-check-input playlist-check" data-select-all="library"
+               title="Select every asset" aria-label="Select every asset">
         {% endif %}
-        {% endfor %}
-        {% else %}
-        {% include "_asset_row.html" with asset=row.asset is_active=False %}
+        <h2 id="library-title"><i class="ti ti-photo-video mr-2" aria-hidden="true"></i>All assets</h2>
+        <span class="board-head__hint">Every file, once. Deleting here deletes the file.</span>
+      </div>
+      <div class="board-head__tools">
+        {% if library|length > 8 %}
+        <input type="search" class="app-input board-search" placeholder="Search assets"
+               aria-label="Search assets" x-model="libraryQuery">
         {% endif %}
-        {% endfor %}
-      </tbody>
-    </table>
-    {% else %}
-    {% include "_empty_assets.html" with is_active=False %}
-    {% endif %}
+        <span class="surface__count">{{ library|length }} asset{{ library|length|pluralize }}</span>
+      </div>
+    </header>
+    <ul class="playlist-items board-list board-list--library" data-list="library" data-drop-zone="library">
+      {% for row in library %}
+      {% include "_library_row.html" with row=row asset=row.asset %}
+      {% empty %}
+      <li class="board-empty board-empty--blank">
+        {% include "_empty_assets.html" %}
+      </li>
+      {% endfor %}
+    </ul>
   </section>
 </div>
-
-{% comment %}initAssetTableSortable now reads the order URL from the data-order-url attribute on #asset-table and binds itself on DOMContentLoaded + on every htmx:afterSwap. The previous inline-script approach raced with home.js: at initial page parse the script ran before window.initAssetTableSortable was defined (defer), so Sortable never bound until the first htmx swap.{% endcomment %}

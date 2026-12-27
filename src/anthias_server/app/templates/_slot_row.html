@@ -1,0 +1,45 @@
+{% load asset_filters %}
+{% comment %} One asset slot, in Enabled or in a playlist. Expects
+   `entry` = {item, asset} and `where`, the name of the list it is in
+   (for the x button's label). Duration and loops belong to this slot:
+   the same asset can differ in each place it is used. The name is the
+   asset's own and is edited under All assets. {% endcomment %}
+{% url 'anthias_app:playlist_item_update' playlist_id=entry.item.playlist_id item_id=entry.item.id as item_url %}
+<li class="playlist-row slot-row{% if not entry.asset.is_enabled %} is-off{% endif %}"
+    data-item-id="{{ entry.item.id }}" data-kind="asset" data-asset-id="{{ entry.asset.asset_id }}">
+  <div class="playlist-row__line">
+    <button type="button" class="drag-handle" data-drag-handle
+            title="Drag to move. Arrow keys reorder."
+            aria-label="Move {{ entry.asset.name|default:'asset' }}: drag, or press the up or down arrow">
+      <i class="ti ti-grip-vertical" aria-hidden="true"></i>
+    </button>
+    <input type="checkbox" class="app-check-input playlist-check" data-select-item="{{ entry.item.id }}"
+           aria-label="Select {{ entry.asset.name|default:'asset' }}">
+    {% include "_asset_thumb.html" with asset=entry.asset %}
+    <span class="playlist-row__name">
+      <span class="playlist-row__title">{{ entry.asset.name|default:entry.asset.uri }}</span>
+      {% include "_slot_status.html" with asset=entry.asset slotted=True %}
+    </span>
+    <span class="playlist-row__timing">
+      <span class="playlist-items__timing{% if entry.item.duration is not None %} is-overridden{% endif %}">
+        {% include "_inline_edit.html" with url=item_url field='duration' unit='sec' value=entry.item.effective_duration display=entry.item.effective_duration|humanize_duration kind='number' min=0 max=entry.asset.natural_duration_s label='Seconds this slot plays' title='Click to change how long this slot plays' %}
+      </span>
+      <span class="playlist-items__timing{% if entry.item.loops is not None %} is-overridden{% endif %}">
+        {% include "_inline_edit.html" with url=item_url field='loops' unit='×' value=entry.item.effective_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row for this slot' title='Click to change how many times this slot plays in a row' %}
+      </span>
+    </span>
+    <span class="playlist-items__actions">
+      <form method="post" class="inline m-0"
+            action="{% url 'anthias_app:playlist_remove_item' entry.item.playlist_id entry.item.id %}"
+            hx-post="{% url 'anthias_app:playlist_remove_item' entry.item.playlist_id entry.item.id %}"
+            hx-target="#asset-table" hx-swap="outerHTML">
+        {% csrf_token %}
+        <button type="submit" class="app-btn app-btn-icon row-x"
+                title="Remove from {{ where }}. The file is kept."
+                aria-label="Remove {{ entry.asset.name|default:'asset' }} from {{ where }}">
+          <i class="ti ti-x" aria-hidden="true"></i>
+        </button>
+      </form>
+    </span>
+  </div>
+</li>

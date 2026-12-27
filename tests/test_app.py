@@ -7,18 +7,36 @@ started inside the same container on localhost:8080. The test process
 and uvicorn share one SQLite file (``ENVIRONMENT=test`` +
 ``ANTHIAS_TEST_DB_PATH=/data/.anthias/test.db`` on both sides), so
 ``Asset.objects.create(...)`` from a fixture is visible to the page
-on the next ``page.goto()``. ``transaction=True`` flushes the assets
-table between tests for isolation.
+on the next ``page.goto()``. ``transaction=True`` flushes the tables
+between tests for isolation.
+
+The web UI has two tabs. ``/`` is **Playing**: what is on screen and
+the sequence it sits in, read-only. ``/assets/`` is **Assets**, where
+everything is edited, in three tables:
+
+  - Enabled: the play sequence. One row is one *slot*: an asset, or a
+    playlist. ``x`` on a row removes that slot and keeps the file.
+  - Playlists: reusable groups, each either in Enabled or not.
+  - All assets: the library, every asset once. Deleting here deletes
+    the file.
+
+There is no enable switch: an asset plays when it holds a slot, so
+"enable" is adding a slot (``+``, a drag, or the bulk bar's Add to)
+and "disable" is removing its last one.
 
 Tests are grouped:
 
   1. Smoke / regression
-  2. Asset table rendering
+  2. Assets-tab rendering
   3. Add asset (URL + uploads)
   4. Edit / preview / delete modals
-  5. Toggle enable/disable
-  6. Drag-reorder
-  7. Settings + system info pages
+  5. Enable / disable (slots in Enabled)
+  6. Drag and drop, keyboard reorder
+  7. Bulk bar
+  8. Playlists
+  9. Playing tab
+ 10. Settings + system info pages
+ 11. Display power (HDMI-CEC)
 
 Playwright's locator API auto-waits for elements to be visible and
 actionable, so the fixed ``sleep()``s + custom retry helpers we needed
@@ -42,9 +60,15 @@ from time import monotonic, sleep
 from typing import Any
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Locator, Page, expect
 
-from anthias_server.app.models import Asset
+from anthias_server.app.models import (
+    Asset,
+    Playlist,
+    PlaylistItem,
+    append_playlist_to_default,
+    get_default_playlist,
+)
 from anthias_server.settings import settings
 from tests._seed_data import (
     CHOTCHKIES_FLAIR_POLICY,
@@ -55,10 +79,20 @@ from tests._seed_data import (
 from tests.conftest import MarketingShotFn
 
 BASE_URL = 'http://localhost:8080'
+# The two tabs: `/` is the read-only Playing tab, `/assets/` is where
+# everything is edited.
+PLAYING_URL = f'{BASE_URL}/'
+ASSETS_URL = f'{BASE_URL}/assets/'
 SETTINGS_URL = f'{BASE_URL}/settings/'
 SYSTEM_INFO_URL = f'{BASE_URL}/system-info/'
 
 DEFAULT_TIMEOUT_MS = 15_000
+
+# The rows of the Assets tab's three tables, top-level only (a
+# playlist card's own rows are nested further down).
+ENABLED_ROWS = '#enabled-section ul[data-list="enabled"] > li.playlist-row'
+LIBRARY_ROWS = '#library-section ul[data-list="library"] > li.library-row'
+PLAYLIST_CARDS = '#playlists ul[data-list="playlists"] > li.playlist-row--card'
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +167,9 @@ def _wait_alpine(
     page.wait_for_function(
         """([expression, expected]) => {
             const el = document.querySelector('[x-data*="homeApp"]');
-            if (!el) return false;
+            // No Alpine yet: the page is still loading (a form that
+            // posts natively reloads it), so keep polling.
+            if (!el || !window.Alpine) return false;
             const state = window.Alpine.$data(el);
             const actual = eval(expression);
             return JSON.stringify(actual) === JSON.stringify(expected);
@@ -144,15 +180,76 @@ def _wait_alpine(
 
 
 def _disable_asset_poll(page: Page) -> None:
-    """Strip the 5 s asset-table htmx poll so a swap doesn't cancel a
-    click or drag mid-test. Call AFTER the page has loaded."""
-    page.evaluate(
+    """Park the Assets tab's 10 s background poll so a swap can't land
+    under a click or a drag mid-test.
+
+    The poll's hx-trigger is gated on ``window.assetBoardIdle()``
+    (board.ts); answering "busy" from here on stops the timer from
+    fetching for the life of the page, across every swap, while the
+    refreshes that follow a write still run. Call AFTER the page has
+    loaded: home.js installs the real gate when it boots."""
+    parked = page.evaluate(
         """() => {
-            const el = document.getElementById('asset-table');
-            if (el) el.removeAttribute('hx-trigger');
-            if (window.htmx) window.htmx.process(document.body);
+            const table = document.getElementById('asset-table');
+            const trigger = table ? table.getAttribute('hx-trigger') : '';
+            if (
+                !(trigger || '').includes('window.assetBoardIdle()') ||
+                typeof window.assetBoardIdle !== 'function'
+            ) {
+                return false;
+            }
+            window.assetBoardIdle = () => false;
+            return true;
         }"""
     )
+    # Fail here, not as a flaky click three tests later, if the gate
+    # is ever renamed or dropped from the poll's trigger.
+    assert parked, 'the asset poll is no longer gated on assetBoardIdle()'
+
+
+def _library_row(page: Page, asset_id: str) -> Locator:
+    """The asset's one row under All assets: its name and default
+    timing, and the Preview / Edit / Delete buttons."""
+    return page.locator(f'li.library-row[data-asset-id="{asset_id}"]')
+
+
+def _slot_rows(page: Page, asset_id: str) -> Locator:
+    """The asset's slots in Enabled: one row per time it plays."""
+    return page.locator(
+        f'#enabled-section li.slot-row[data-asset-id="{asset_id}"]'
+    )
+
+
+def _expect_enabled_order(page: Page, asset_ids: list[str]) -> None:
+    """Enabled holds exactly these asset slots, top to bottom."""
+    rows = page.locator(ENABLED_ROWS)
+    expect(rows).to_have_count(len(asset_ids))
+    for index, asset_id in enumerate(asset_ids):
+        expect(rows.nth(index)).to_have_attribute('data-asset-id', asset_id)
+
+
+def _enabled_slots() -> list[str]:
+    """Asset ids of the Enabled list's asset slots as stored (the
+    Default playlist's items), in play order."""
+    return [
+        str(asset_id)
+        for asset_id in get_default_playlist()
+        .items.filter(asset__isnull=False)
+        .order_by('position', 'id')
+        .values_list('asset_id', flat=True)
+    ]
+
+
+def _create_unused(spec: dict[str, Any]) -> Asset:
+    """An asset the way the Assets tab leaves it once its last slot is
+    removed: in the library, switched off, in no list.
+
+    Creating an asset always gives it a slot in Enabled (the post_save
+    hook, whatever ``is_enabled`` says), so the slot is taken away
+    again here."""
+    asset = Asset.objects.create(**{**spec, 'is_enabled': 0})
+    PlaylistItem.objects.filter(asset=asset).delete()
+    return asset
 
 
 def _drop_files_on_page(
@@ -255,41 +352,47 @@ def _wait_db(
     raise AssertionError(f'wait_db {description!r} timed out')
 
 
-def _drag_handle_to_row(
-    page: Page, src_asset_id: str, dst_asset_id: str
-) -> None:
-    """Pointer-events drag of one row's grip handle onto the lower
-    half of another row. The Anthias drag is implemented with raw
-    pointerdown/pointermove/pointerup (not HTML5 D&D), so Playwright's
-    ``locator.drag_to`` won't trigger it — we drive the mouse manually
-    with paced steps so the pointermove handler sees enough movement
-    to trigger an insertBefore. Mirrors what a human's drag looks
-    like to the listener."""
-    src_handle = page.locator(
-        f'tr[data-asset-id="{src_asset_id}"] .drag-handle'
+def _scroll_to_centre(target: Locator) -> None:
+    """Put ``target`` mid-viewport, clear of the fixed navbar (which
+    would otherwise be what the pointer lands on) and of the edge
+    bands where a drag auto-scrolls the page."""
+    target.evaluate(
+        "el => el.scrollIntoView({ block: 'center', behavior: 'instant' })"
     )
-    dst_row = page.locator(f'tr[data-asset-id="{dst_asset_id}"]')
 
-    src_box = src_handle.bounding_box()
-    dst_box = dst_row.bounding_box()
-    assert src_box and dst_box, 'drag source/target not laid out'
 
-    sx = src_box['x'] + src_box['width'] / 2
-    sy = src_box['y'] + src_box['height'] / 2
-    ex = dst_box['x'] + 200
-    ey = dst_box['y'] + dst_box['height'] - 4
-
-    page.mouse.move(sx, sy)
+def _begin_drag(page: Page, handle: Locator) -> None:
+    """Press a row's grip and move far enough for board.ts to call it
+    a drag (its threshold is 4 px). The drag is raw pointer events,
+    not HTML5 drag and drop, so Playwright's ``locator.drag_to`` does
+    not trigger it: the mouse is driven by hand, the way a person
+    drags. Leaves the button down; finish with ``_drag_over`` and
+    ``page.mouse.up()``."""
+    _scroll_to_centre(handle)
+    box = handle.bounding_box()
+    assert box, 'drag handle not laid out'
+    x = box['x'] + box['width'] / 2
+    y = box['y'] + box['height'] / 2
+    page.mouse.move(x, y)
     page.mouse.down()
-    page.wait_for_timeout(150)
-    for i in range(1, 16):
-        page.mouse.move(
-            sx + (ex - sx) * i / 15,
-            sy + (ey - sy) * i / 15,
-        )
-        page.wait_for_timeout(40)
-    page.wait_for_timeout(200)
-    page.mouse.up()
+    page.mouse.move(x + 8, y + 8, steps=4)
+    expect(page.locator('.playlist-drag-ghost')).to_be_visible()
+
+
+def _drag_over(page: Page, target: Locator, *, fraction: float = 0.5) -> None:
+    """Carry the drag in flight to ``target`` and hold it there,
+    ``fraction`` of the way down it. Over a row, the upper half drops
+    before that row and the lower half after it."""
+    _scroll_to_centre(target)
+    box = target.bounding_box()
+    assert box, 'drop target not laid out'
+    x = box['x'] + box['width'] / 2
+    y = box['y'] + box['height'] * fraction
+    page.mouse.move(x, y, steps=12)
+    assert target.evaluate(
+        '(el, [x, y]) => el.contains(document.elementFromPoint(x, y))',
+        [x, y],
+    ), 'something covers the drop point (navbar, bulk bar, a toast?)'
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +416,10 @@ def _default_timeout(page: Page) -> None:
 @pytest.fixture
 def reset_assets() -> None:
     Asset.objects.all().delete()
+    # Playlists live beside the assets on the Assets tab. The Default
+    # playlist (the Enabled list) stays: the server recreates it on
+    # demand anyway.
+    Playlist.objects.filter(is_default=False).delete()
 
 
 # ---------------------------------------------------------------------------
@@ -322,12 +429,40 @@ def reset_assets() -> None:
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_home_page_renders(reset_assets: None, page: Page) -> None:
-    """Sanity: home loads, the homeApp x-data root mounts, no 5xx."""
-    page.goto(BASE_URL)
+def test_playing_page_renders(reset_assets: None, page: Page) -> None:
+    """Sanity: ``/`` is the Playing tab. With nothing enabled it shows
+    the idle card and an empty sequence that points at Assets; no
+    5xx."""
+    page.goto(PLAYING_URL)
     expect(
-        page.get_by_role('heading', name='Live Overview and Asset Management')
+        page.get_by_role('heading', name='Playing', exact=True)
     ).to_be_visible()
+    playing = page.locator('#playing')
+    expect(playing).to_be_visible()
+    expect(playing.get_by_text('Nothing is playing')).to_be_visible()
+    expect(playing.locator('.empty-state__title')).to_have_text(
+        'Nothing is enabled'
+    )
+    expect(playing.get_by_role('link', name='Go to Assets')).to_have_attribute(
+        'href', '/assets/'
+    )
+    expect(playing.locator('li.playing-row')).to_have_count(0)
+    assert 'Internal Server Error' not in page.content()
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_assets_page_renders(reset_assets: None, page: Page) -> None:
+    """Sanity: the Assets tab loads with its three tables, the homeApp
+    x-data root mounts, no 5xx."""
+    page.goto(ASSETS_URL)
+    expect(
+        page.get_by_role('heading', name='Assets', exact=True)
+    ).to_be_visible()
+    for section in ('Enabled', 'Playlists', 'All assets'):
+        expect(
+            page.get_by_role('heading', name=section, exact=True)
+        ).to_be_visible()
     page.wait_for_function(
         '() => {'
         '  const el = document.querySelector(\'[x-data*="homeApp"]\');'
@@ -340,10 +475,18 @@ def test_home_page_renders(reset_assets: None, page: Page) -> None:
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_no_console_errors_on_load(reset_assets: None, page: Page) -> None:
-    """The deferred home.js + vendor.js bundles must execute without
-    throwing. A console error on a fresh page load means the minifier
-    or an import broke the bundle — same class of regression as the
+@pytest.mark.parametrize(
+    ('url', 'heading'),
+    [(PLAYING_URL, 'Playing'), (ASSETS_URL, 'Assets')],
+    ids=['playing', 'assets'],
+)
+def test_no_console_errors_on_load(
+    reset_assets: None, page: Page, url: str, heading: str
+) -> None:
+    """The deferred bundles (playing.js on the Playing tab, home.js on
+    the Assets tab, vendor.js on both) must execute without throwing.
+    A console error on a fresh page load means the minifier or an
+    import broke the bundle — same class of regression as the
     Bun --minify-identifiers bug."""
     errors: list[str] = []
     page.on('pageerror', lambda exc: errors.append(f'pageerror: {exc}'))
@@ -356,9 +499,9 @@ def test_no_console_errors_on_load(reset_assets: None, page: Page) -> None:
             else None
         ),
     )
-    page.goto(BASE_URL)
+    page.goto(url)
     expect(
-        page.get_by_role('heading', name='Live Overview and Asset Management')
+        page.get_by_role('heading', name=heading, exact=True)
     ).to_be_visible()
     assert errors == [], f'unexpected console errors: {errors!r}'
 
@@ -373,9 +516,9 @@ def test_alpine_click_handlers_fire_on_production_bundle(
     ``@click="openAdd()"`` silently became a no-op (mode ended up
     holding a Set leaked from another module). With whitespace+syntax
     minification only, this test must pass."""
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     expect(
-        page.get_by_role('heading', name='Live Overview and Asset Management')
+        page.get_by_role('heading', name='Assets', exact=True)
     ).to_be_visible()
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
@@ -383,14 +526,14 @@ def test_alpine_click_handlers_fire_on_production_bundle(
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_home_renders_with_full_schedule(
+def test_assets_page_renders_with_full_library(
     reset_assets: None,
     page: Page,
     marketing_screenshot: MarketingShotFn,
 ) -> None:
-    """A six-row, mixed-mimetype schedule must render the asset table
-    with every row's drag handle and action cluster reachable. The
-    per-row tests below verify one row at a time and so miss
+    """Six mixed-mimetype assets must render in both Enabled and All
+    assets with every row's drag handle and action cluster reachable.
+    The per-row tests below verify one row at a time and so miss
     regressions where a layout change pushes later rows past the
     table's right edge or stacks action buttons under a sibling cell.
 
@@ -400,80 +543,95 @@ def test_home_renders_with_full_schedule(
     for spec in seeds:
         Asset.objects.create(**spec)
 
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     expect(
-        page.get_by_role('heading', name='Live Overview and Asset Management')
+        page.get_by_role('heading', name='Assets', exact=True)
     ).to_be_visible()
 
-    rows = page.locator('tr[data-asset-id]')
-    expect(rows).to_have_count(len(seeds))
+    # Every asset is in the library once, and every one of them holds
+    # a slot in Enabled (creating an asset gives it one) in play_order.
+    enabled = page.locator(ENABLED_ROWS)
+    library = page.locator(LIBRARY_ROWS)
+    expect(enabled).to_have_count(len(seeds))
+    expect(library).to_have_count(len(seeds))
+    _expect_enabled_order(page, [spec['asset_id'] for spec in seeds])
 
     viewport = page.viewport_size
     assert viewport, 'viewport size missing'
 
-    # For every row, verify that (a) the name cell has a real width
-    # (catches the regression where a flex parent collapses a column),
-    # (b) the row's right edge stays within the viewport (catches a
-    # layout regression that pushes the action cluster off-screen),
-    # (c) every enabled row's drag handle stays visible (only
-    # is_enabled rows render one — see
-    # test_inactive_row_has_no_drag_handle), and (d) the rightmost
-    # action button — the delete trash — is visible and clickable.
-    # Together these guard the "drag handle and action cluster stay
-    # reachable" behaviour the docstring promises, not just that the
-    # rows exist.
-    for i, spec in enumerate(seeds):
-        row = rows.nth(i)
+    # For every row, in both tables, verify that (a) the name has a
+    # real width (catches the regression where a flex parent collapses
+    # a column), (b) the row's right edge stays within the viewport
+    # (catches a layout regression that pushes the action cluster
+    # off-screen), (c) the drag handle is visible, and (d) the
+    # rightmost action button — the x of a slot, the bin of a library
+    # row — is visible and inside the viewport. Together these guard
+    # the "drag handle and action cluster stay reachable" behaviour the
+    # docstring promises, not just that the rows exist.
+    #
+    # The +1 tolerance: Playwright reports bounding boxes as
+    # floating-point CSS pixels and sub-pixel rounding (especially
+    # under the 3× marketing device scale) can produce a right edge
+    # like 1400.2 for a button that's visually in-bounds.
+    def _check_row(row: Locator, label: str, last_action: str) -> None:
         row_box = row.bounding_box()
-        assert row_box, f'row {i} has no bounding box'
+        assert row_box, f'{label} has no bounding box'
         assert row_box['x'] + row_box['width'] <= viewport['width'] + 1, (
-            f'row {i} extends past viewport right edge: '
+            f'{label} extends past viewport right edge: '
             f'row_right={row_box["x"] + row_box["width"]:.1f}, '
             f'viewport={viewport["width"]}'
         )
 
-        name_cell = row.locator('.asset-cell-name__primary')
-        expect(name_cell).to_be_visible()
-        name_box = name_cell.bounding_box()
+        name = row.locator('.playlist-row__title')
+        expect(name).to_be_visible()
+        name_box = name.bounding_box()
         assert name_box and name_box['width'] > 0, (
-            f'row {i} name cell collapsed to zero width: {name_box!r}'
+            f'{label} name collapsed to zero width: {name_box!r}'
         )
 
-        if spec['is_enabled']:
-            drag_handle = row.locator('.drag-handle')
-            expect(drag_handle).to_be_visible()
-            handle_box = drag_handle.bounding_box()
-            assert handle_box and handle_box['width'] > 0, (
-                f'row {i} drag handle has no width: {handle_box!r}'
-            )
+        drag_handle = row.locator('[data-drag-handle]')
+        expect(drag_handle).to_be_visible()
+        handle_box = drag_handle.bounding_box()
+        assert handle_box and handle_box['width'] > 0, (
+            f'{label} drag handle has no width: {handle_box!r}'
+        )
 
-        # The Delete button is the rightmost action cell. Locating
-        # by title rather than nth-child means a re-ordering of the
-        # action cluster still finds the right element. The +1
-        # tolerance mirrors the row-edge check — Playwright reports
-        # bounding boxes as floating-point CSS pixels and sub-pixel
-        # rounding (especially under the 3× marketing device scale)
-        # can produce a right edge like 1400.2 for a button that's
-        # visually in-bounds.
-        delete_btn = row.locator('button[title="Delete"]')
-        expect(delete_btn).to_be_visible()
-        del_box = delete_btn.bounding_box()
+        # Located by class / title rather than nth-child so a
+        # re-ordering of the action cluster still finds the right
+        # element.
+        action = row.locator(last_action)
+        expect(action).to_be_visible()
+        action_box = action.bounding_box()
         assert (
-            del_box
-            and del_box['x'] + del_box['width'] <= viewport['width'] + 1
-        ), f'row {i} Delete button pushed past viewport: {del_box!r}'
+            action_box
+            and action_box['x'] + action_box['width'] <= viewport['width'] + 1
+        ), f'{label} last action pushed past viewport: {action_box!r}'
+
+    for i in range(len(seeds)):
+        _check_row(enabled.nth(i), f'Enabled row {i}', '.row-x')
+        _check_row(
+            library.nth(i),
+            f'library row {i}',
+            'button[title="Delete this asset"]',
+        )
+
+    # The seed that is switched off keeps its slot, dimmed.
+    off = [spec['asset_id'] for spec in seeds if not spec['is_enabled']]
+    assert len(off) == 1
+    expect(_slot_rows(page, off[0])).to_have_class(re.compile(r'\bis-off\b'))
+    expect(page.locator(f'{ENABLED_ROWS}.is-off')).to_have_count(1)
 
     marketing_screenshot('home')
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_add_asset_modal_layers_over_full_schedule(
+def test_add_asset_modal_layers_over_full_library(
     reset_assets: None,
     page: Page,
     marketing_screenshot: MarketingShotFn,
 ) -> None:
-    """Add-asset modal must layer correctly above a populated table.
+    """Add-asset modal must layer correctly above populated tables.
     Asserts that the modal card has a non-zero bounding box inside
     the visible viewport AND that an asset row directly underneath
     its centre is occluded — catches the two failure modes that the
@@ -486,9 +644,9 @@ def test_add_asset_modal_layers_over_full_schedule(
     for spec in seeds:
         Asset.objects.create(**spec)
 
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     expect(
-        page.get_by_role('heading', name='Live Overview and Asset Management')
+        page.get_by_role('heading', name='Assets', exact=True)
     ).to_be_visible()
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
@@ -529,7 +687,7 @@ def test_add_asset_modal_layers_over_full_schedule(
         f'modal card collapsed: {card_box!r}'
     )
     # +1px tolerance on each edge for the same sub-pixel-rounding
-    # reason as the home-row check above.
+    # reason as the row check above.
     assert (
         card_box['x'] >= -1
         and card_box['y'] >= -1
@@ -563,45 +721,90 @@ def test_add_asset_modal_layers_over_full_schedule(
 
 
 # ---------------------------------------------------------------------------
-# 2. Asset-table rendering
+# 2. Assets-tab rendering
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
 def test_empty_state_when_no_assets(reset_assets: None, page: Page) -> None:
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     expect(
-        page.get_by_role('heading', name='Live Overview and Asset Management')
+        page.get_by_role('heading', name='Assets', exact=True)
     ).to_be_visible()
-    expect(page.locator('tr[data-asset-id]')).to_have_count(0)
+    expect(page.locator(ENABLED_ROWS)).to_have_count(0)
+    expect(page.locator(PLAYLIST_CARDS)).to_have_count(0)
+    expect(page.locator(LIBRARY_ROWS)).to_have_count(0)
+    expect(page.locator('#enabled-section .board-empty')).to_contain_text(
+        'Nothing is enabled'
+    )
+    expect(page.locator('#library-section .empty-state__title')).to_have_text(
+        'No assets yet'
+    )
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_active_row_renders_with_drag_handle(
+def test_enabled_asset_renders_in_enabled_and_library(
     reset_assets: None, page: Page
 ) -> None:
+    """An asset that plays shows twice: as a slot in Enabled, and as
+    its one row under All assets, which says where it is used. Both
+    rows can be dragged."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
 
-    row = page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
+    slot = _slot_rows(page, asset_active['asset_id'])
+    expect(slot).to_have_count(1)
+    expect(slot).to_be_visible()
+    expect(slot.locator('[data-drag-handle]')).to_be_visible()
+    expect(slot).to_contain_text(asset_active['name'])
+    expect(slot).not_to_have_class(re.compile(r'\bis-off\b'))
+
+    row = _library_row(page, asset_active['asset_id'])
     expect(row).to_be_visible()
-    expect(row.locator('.drag-handle')).to_be_visible()
-    expect(row).to_contain_text(asset_active['name'])
+    expect(row.locator('[data-drag-handle]')).to_be_visible()
+    expect(row.locator('.inline-edit--name .inline-edit__value')).to_have_text(
+        asset_active['name']
+    )
+    expect(row.locator('.schedule-chip--on')).to_contain_text('Enabled')
+    expect(row.locator('.schedule-chip--disabled')).to_have_count(0)
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_inactive_row_has_no_drag_handle(
+def test_switched_off_asset_keeps_its_slot_with_an_off_chip(
     reset_assets: None, page: Page
 ) -> None:
+    """An asset that is off but still holds a slot (an API client
+    disabled it, or created it disabled) stays listed in Enabled,
+    dimmed, behind an Off chip — and can still be moved."""
     Asset.objects.create(**asset_disabled)
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
 
-    row = page.locator(f'tr[data-asset-id="{asset_disabled["asset_id"]}"]')
+    slot = _slot_rows(page, asset_disabled['asset_id'])
+    expect(slot).to_have_count(1)
+    expect(slot).to_have_class(re.compile(r'\bis-off\b'))
+    expect(slot.locator('.chip-button')).to_contain_text('Off')
+    expect(slot.locator('[data-drag-handle]')).to_be_visible()
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_unused_asset_is_only_in_the_library(
+    reset_assets: None, page: Page
+) -> None:
+    """An asset in no list is not in Enabled at all. Its library row
+    says so with a Not playing chip."""
+    asset = _create_unused(asset_disabled)
+    page.goto(ASSETS_URL)
+
+    row = _library_row(page, asset.asset_id)
     expect(row).to_be_visible()
-    expect(row.locator('.drag-handle')).to_have_count(0)
+    expect(row).to_have_class(re.compile(r'\bis-unused\b'))
+    expect(row.locator('.schedule-chip--disabled')).to_have_text('Not playing')
+    expect(_slot_rows(page, asset.asset_id)).to_have_count(0)
+    expect(page.locator(ENABLED_ROWS)).to_have_count(0)
 
 
 @pytest.mark.integration
@@ -610,8 +813,18 @@ def test_asset_row_shows_humanised_duration(
     reset_assets: None, page: Page
 ) -> None:
     Asset.objects.create(**{**asset_active, 'duration': 125})
-    page.goto(BASE_URL)
-    expect(page.get_by_text('2m 5s')).to_be_visible()
+    page.goto(ASSETS_URL)
+    for row in (
+        _slot_rows(page, asset_active['asset_id']),
+        _library_row(page, asset_active['asset_id']),
+    ):
+        expect(
+            row.locator('.inline-edit--duration .inline-edit__value')
+        ).to_have_text('2m 5s')
+    # The Enabled header totals one pass of the sequence.
+    expect(page.locator('#enabled-section .surface__count')).to_contain_text(
+        '2m 5s'
+    )
 
 
 @pytest.mark.integration
@@ -620,25 +833,156 @@ def test_inline_loops_editor_takes_typing_on_first_click(
     reset_assets: None, page: Page
 ) -> None:
     """One click opens the loops box with the cursor in it: typing
-    and Enter save without a second click into the field."""
+    and Enter save without a second click into the field. On a slot
+    row the value belongs to that slot; the asset's own default (the
+    library row) is left alone."""
     asset = Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    cell = page.locator(
-        f'tr[data-asset-id="{asset.asset_id}"] td[data-label="Loops"]'
-    )
+    page.goto(ASSETS_URL)
+    cell = _slot_rows(page, asset.asset_id).locator('.inline-edit--loops')
     cell.locator('.inline-edit__value').click()
     field = cell.locator('input[name="loops"]')
     expect(field).to_be_focused()
     page.keyboard.type('3')
     page.keyboard.press('Enter')
     expect(
-        page.locator(
-            f'tr[data-asset-id="{asset.asset_id}"] '
-            'td[data-label="Loops"] .inline-edit__value'
+        _slot_rows(page, asset.asset_id).locator(
+            '.inline-edit--loops .inline-edit__value'
         )
     ).to_have_text('3×')
+    expect(
+        _library_row(page, asset.asset_id).locator(
+            '.inline-edit--loops .inline-edit__value'
+        )
+    ).to_have_text('1×')
+    assert PlaylistItem.objects.get(asset=asset).loops == 3
     asset.refresh_from_db()
-    assert (asset.metadata or {}).get('loops') == 3
+    assert 'loops' not in (asset.metadata or {})
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_library_inline_loops_sets_the_asset_default(
+    reset_assets: None, page: Page
+) -> None:
+    """The same editor on a library row writes the asset's own loops.
+    A slot with no count of its own follows it."""
+    asset = Asset.objects.create(**asset_active)
+    page.goto(ASSETS_URL)
+    cell = _library_row(page, asset.asset_id).locator('.inline-edit--loops')
+    cell.locator('.inline-edit__value').click()
+    expect(cell.locator('input[name="loops"]')).to_be_focused()
+    page.keyboard.type('4')
+    page.keyboard.press('Enter')
+    for row in (
+        _library_row(page, asset.asset_id),
+        _slot_rows(page, asset.asset_id),
+    ):
+        expect(
+            row.locator('.inline-edit--loops .inline-edit__value')
+        ).to_have_text('4×')
+    asset.refresh_from_db()
+    assert (asset.metadata or {}).get('loops') == 4
+    assert PlaylistItem.objects.get(asset=asset).loops is None
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_library_inline_rename_shows_everywhere(
+    reset_assets: None, page: Page
+) -> None:
+    """The name is click-to-edit on the library row, and it is the
+    asset's: the slot in Enabled shows the new name too."""
+    asset = Asset.objects.create(**asset_active)
+    page.goto(ASSETS_URL)
+    row = _library_row(page, asset.asset_id)
+    row.locator('.inline-edit--name .inline-edit__value').click()
+    expect(row.locator('input[name="name"]')).to_be_focused()
+    # The field opens with its text selected, so typing replaces it.
+    page.keyboard.type('TPS Reports')
+    page.keyboard.press('Enter')
+
+    expect(row.locator('.inline-edit--name .inline-edit__value')).to_have_text(
+        'TPS Reports'
+    )
+    expect(
+        _slot_rows(page, asset.asset_id).locator('.playlist-row__title')
+    ).to_have_text('TPS Reports')
+    asset.refresh_from_db()
+    assert asset.name == 'TPS Reports'
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ('width', 'height'),
+    [(1400, 900), (390, 844)],
+    ids=['desktop', 'phone'],
+)
+def test_long_address_stays_inside_its_library_row(
+    reset_assets: None, page: Page, width: int, height: int
+) -> None:
+    """A web page's address is shown under its name on one line. A
+    long one must end in an ellipsis inside the row: it used to run
+    through the duration, loops and buttons and make the whole page
+    scroll sideways."""
+    asset = Asset.objects.create(
+        **{
+            **asset_active,
+            'asset_id': 'long-address',
+            'name': 'Quarterly dashboard',
+            'mimetype': 'webpage',
+            'uri': 'https://dashboards.example.com/d/' + 'tps-report-' * 26,
+        }
+    )
+    page.set_viewport_size({'width': width, 'height': height})
+    page.goto(ASSETS_URL)
+    row = _library_row(page, asset.asset_id)
+    address = row.locator('.library-row__address')
+    expect(address).to_be_visible()
+
+    edges = row.evaluate(
+        """row => {
+            const right = el => el.getBoundingClientRect().right
+            return {
+                row: right(row),
+                address: right(row.querySelector('.library-row__address')),
+                page: document.documentElement.scrollWidth,
+                window: document.documentElement.clientWidth,
+            }
+        }"""
+    )
+    assert edges['address'] <= edges['row'], edges
+    assert edges['page'] <= edges['window'], edges
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_edit_dialog_saves_in_place(reset_assets: None, page: Page) -> None:
+    """Saving the Edit dialog swaps the tables in place: the page is
+    not reloaded, so the operator stays where they were. (The form is
+    created by an Alpine x-if after htmx has scanned the page, and
+    until it was handed to htmx its hx-post did nothing and Save was
+    a full page load.)"""
+    asset = Asset.objects.create(**asset_active)
+    page.goto(ASSETS_URL)
+    # Survives only as long as this document does.
+    page.evaluate('window.__sameDocument = true')
+    _open_edit_modal(page, asset.asset_id)
+    page.locator('form[action*="/update"] input[name="name"]').fill(
+        'Bill Lumbergh memo'
+    )
+
+    assert _submit_edit_form(page, asset.asset_id) == 200
+
+    _wait_alpine(page, 'state.mode', None)
+    expect(
+        _library_row(page, asset.asset_id).locator(
+            '.inline-edit--name .inline-edit__value'
+        )
+    ).to_have_text('Bill Lumbergh memo')
+    assert page.evaluate('window.__sameDocument === true')
+    asset.refresh_from_db()
+    assert asset.name == 'Bill Lumbergh memo'
 
 
 # ---------------------------------------------------------------------------
@@ -649,7 +993,7 @@ def test_inline_loops_editor_takes_typing_on_first_click(
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
 def test_add_asset_modal_opens(reset_assets: None, page: Page) -> None:
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
 
@@ -657,7 +1001,7 @@ def test_add_asset_modal_opens(reset_assets: None, page: Page) -> None:
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
 def test_add_asset_via_url(reset_assets: None, page: Page) -> None:
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
 
@@ -671,6 +1015,10 @@ def test_add_asset_via_url(reset_assets: None, page: Page) -> None:
     asset = Asset.objects.get(uri='https://example.com')
     assert asset.mimetype == 'webpage'
     assert asset.duration == settings['default_duration']
+    # A new asset goes straight into Enabled, and shows in the library.
+    assert asset.is_enabled is True
+    expect(_slot_rows(page, asset.asset_id)).to_have_count(1)
+    expect(_library_row(page, asset.asset_id)).to_be_visible()
 
 
 @pytest.mark.integration
@@ -684,7 +1032,7 @@ def test_add_asset_url_field_is_empty_on_reopen(
     asset was met with the first one's URL still in the box, one
     unnoticed Enter away from a duplicate. openAdd() resets the Add
     pane on every open."""
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
 
@@ -711,7 +1059,7 @@ def test_add_modal_reopens_on_the_url_tab(
     file (or Apps) parked the next open there too, so the default entry
     point for a web asset was whatever the last visit happened to
     touch."""
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
 
@@ -730,7 +1078,7 @@ def test_add_modal_reopens_on_the_url_tab(
 @pytest.mark.django_db(transaction=True)
 def test_add_asset_via_image_upload(reset_assets: None, page: Page) -> None:
     image_file = '/tmp/image.png'
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
 
@@ -755,7 +1103,7 @@ def test_add_asset_via_image_upload(reset_assets: None, page: Page) -> None:
 @pytest.mark.django_db(transaction=True)
 def test_add_asset_via_video_upload(reset_assets: None, page: Page) -> None:
     with _TemporaryCopy('tests/assets/asset.mov', 'video.mov') as video:
-        page.goto(BASE_URL)
+        page.goto(ASSETS_URL)
         page.locator('#add-asset-button').click()
         _wait_alpine(page, 'state.mode', 'add')
         page.get_by_role('tab', name='Upload file').click()
@@ -807,17 +1155,21 @@ def test_add_two_uploads_in_one_modal_session(
             'src/anthias_server/app/static/img/standby.png', 'standby.png'
         ) as image,
     ):
-        page.goto(BASE_URL)
+        page.goto(ASSETS_URL)
         page.locator('#add-asset-button').click()
         _wait_alpine(page, 'state.mode', 'add')
         page.get_by_role('tab', name='Upload file').click()
         page.locator('input[name="file_upload"]').set_input_files(image)
         expect(
-            page.locator('.asset-cell-name__primary', has_text='Standby')
+            page.locator(
+                'li.library-row .playlist-row__title', has_text='Standby'
+            )
         ).to_be_visible(timeout=30_000)
         page.locator('input[name="file_upload"]').set_input_files(video)
         expect(
-            page.locator('.asset-cell-name__primary', has_text='Video')
+            page.locator(
+                'li.library-row .playlist-row__title', has_text='Video'
+            )
         ).to_be_visible(timeout=30_000)
 
     assets = list(Asset.objects.order_by('name'))
@@ -841,7 +1193,7 @@ def test_add_multiple_uploads_at_once(reset_assets: None, page: Page) -> None:
             'src/anthias_server/app/static/img/anthias-loading.png', 'beta.png'
         ) as beta,
     ):
-        page.goto(BASE_URL)
+        page.goto(ASSETS_URL)
         page.locator('#add-asset-button').click()
         _wait_alpine(page, 'state.mode', 'add')
         page.get_by_role('tab', name='Upload file').click()
@@ -881,7 +1233,7 @@ def test_multi_upload_skips_rejected_file_and_continues(
         with _TemporaryCopy(
             'src/anthias_server/app/static/img/standby.png', 'good.png'
         ) as good:
-            page.goto(BASE_URL)
+            page.goto(ASSETS_URL)
             page.locator('#add-asset-button').click()
             _wait_alpine(page, 'state.mode', 'add')
             page.get_by_role('tab', name='Upload file').click()
@@ -926,15 +1278,15 @@ def test_drop_file_anywhere_on_page_uploads_it(
 
     The drop target used to be the dashed zone inside the add-asset
     modal and nothing else, so the gesture everyone tries first — drag
-    a video straight onto the schedule — fell through to the browser,
+    a video straight onto the tables — fell through to the browser,
     which navigated the tab to the local file. The drop here is
-    dispatched on the asset table, which is not a dropzone and never
-    was.
+    dispatched on the tables, which are not a dropzone and never
+    were.
     """
     with _TemporaryCopy(
         'src/anthias_server/app/static/img/standby.png', 'dropped.png'
     ) as image:
-        page.goto(BASE_URL)
+        page.goto(ASSETS_URL)
         _disable_asset_poll(page)
         _drop_files_on_page(page, [image], selector='#asset-table')
 
@@ -963,7 +1315,7 @@ def test_file_drag_is_claimed_from_the_browser(
     opens the dropped file and takes the page with it. Cancelling both
     dragenter and dragover is what keeps the drop ours, so it is
     asserted directly rather than inferred from the upload landing."""
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _disable_asset_poll(page)
 
     claimed = page.evaluate(
@@ -1006,7 +1358,7 @@ def test_drag_over_the_add_modals_url_pane_shows_the_drop_target(
     sign that it does. It shows in its --layered form instead: the
     card, without a second veil over a modal that already dimmed the
     page."""
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _disable_asset_poll(page)
     page.locator('#add-asset-button').click()
     _wait_alpine(page, 'state.mode', 'add')
@@ -1041,14 +1393,12 @@ def test_drag_over_the_add_modals_url_pane_shows_the_drop_target(
 @pytest.mark.django_db(transaction=True)
 def test_edit_modal_opens_with_asset(reset_assets: None, page: Page) -> None:
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    expect(_library_row(page, asset_active['asset_id'])).to_be_visible()
     _disable_asset_poll(page)
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] button[title="Edit"]'
+    _library_row(page, asset_active['asset_id']).locator(
+        'button[title="Edit"]'
     ).click()
     _wait_alpine(page, 'state.mode', 'edit')
     assert (
@@ -1061,14 +1411,12 @@ def test_edit_modal_opens_with_asset(reset_assets: None, page: Page) -> None:
 @pytest.mark.django_db(transaction=True)
 def test_edit_changes_duration(reset_assets: None, page: Page) -> None:
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    expect(_library_row(page, asset_active['asset_id'])).to_be_visible()
     _disable_asset_poll(page)
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] button[title="Edit"]'
+    _library_row(page, asset_active['asset_id']).locator(
+        'button[title="Edit"]'
     ).click()
     _wait_alpine(page, 'state.mode', 'edit')
 
@@ -1090,9 +1438,9 @@ def test_edit_changes_duration(reset_assets: None, page: Page) -> None:
 @pytest.mark.django_db(transaction=True)
 def test_edit_changes_loops(reset_assets: None, page: Page) -> None:
     """The Loops field in the edit modal persists to metadata and the
-    table's Loops column reflects it after the swap."""
+    rows show it after the swap."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
 
     page.locator('#edit-loops').fill('3')
@@ -1108,23 +1456,29 @@ def test_edit_changes_loops(reset_assets: None, page: Page) -> None:
         ),
         description='loops update persisted',
     )
-    row = page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    expect(row.locator('td[data-label="Loops"]')).to_contain_text('3×')
+    # No slot has a count of its own, so both rows follow the asset.
+    for row in (
+        _library_row(page, asset_active['asset_id']),
+        _slot_rows(page, asset_active['asset_id']),
+    ):
+        expect(
+            row.locator('.inline-edit--loops .inline-edit__value')
+        ).to_have_text('3×')
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
 def test_bulk_edit_loops_via_modal(reset_assets: None, page: Page) -> None:
-    """Drive the real bulk-edit modal end to end: select a row, open
-    Edit from the bulk bar, tick Loops, apply, and verify persistence
+    """Drive the real bulk-edit modal end to end: tick a library row,
+    open Edit from the bulk bar, tick Loops, apply, and verify persistence
     — the whole surface the apply_dates group used to occupy."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    row = page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
+    page.goto(ASSETS_URL)
+    row = _library_row(page, asset_active['asset_id'])
     expect(row).to_be_visible()
     _disable_asset_poll(page)
 
-    row.locator('input.js-row-select').click()
+    row.locator('input.playlist-check').check()
     expect(page.locator('.bulk-bar')).to_be_visible()
     page.locator('.bulk-bar button:has-text("Edit")').click()
 
@@ -1143,13 +1497,21 @@ def test_bulk_edit_loops_via_modal(reset_assets: None, page: Page) -> None:
         ),
         description='bulk loops persisted',
     )
+    # A successful apply closes the modal and spends the selection,
+    # and the rows show the new count. (Asserted on the page, not on
+    # Alpine state: this form posts natively, so the page reloads.)
+    expect(page.locator('#bulk-edit-modal-title')).to_be_hidden()
+    expect(page.locator('.bulk-bar')).to_be_hidden()
+    expect(
+        row.locator('.inline-edit--loops .inline-edit__value')
+    ).to_have_text('4×')
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
 def test_edit_renames_asset(reset_assets: None, page: Page) -> None:
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
 
     page.locator('#edit-name').fill('TPS Reports — Final Notice')
@@ -1171,7 +1533,7 @@ def test_edit_save_shows_success_toast(reset_assets: None, page: Page) -> None:
     """Whichever submit path fires (htmx HX-Trigger or full-page
     redirect + Django messages), a success toast must surface."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
 
     page.locator('#edit-name').fill('Toast check')
@@ -1190,7 +1552,7 @@ def test_edit_toggles_nocache_and_skip_asset_check(
     """The two Advanced switches post hidden-false/checkbox-true pairs
     that _checkbox() resolves — both directions must persist."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
     _open_advanced_section(page)
 
@@ -1218,7 +1580,7 @@ def test_edit_webpage_refresh_interval_persists(
     """The auto-refresh field renders for webpage assets only and
     lands in metadata.refresh_interval_s — feature #2813's UI path."""
     Asset.objects.create(**{**asset_active, 'mimetype': 'webpage'})
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
     _open_advanced_section(page)
 
@@ -1247,7 +1609,7 @@ def test_edit_refresh_interval_hidden_for_non_webpage(
     reset_assets: None, page: Page
 ) -> None:
     Asset.objects.create(**asset_active)  # image asset
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
     _open_advanced_section(page)
     expect(page.locator('#edit-refresh-interval')).to_have_count(0)
@@ -1270,7 +1632,7 @@ def test_edit_duration_editable_for_video_capped_at_natural(
             'metadata': {'duration_seconds': 42},
         }
     )
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
     expect(page.locator('#edit-duration')).to_be_enabled()
     expect(page.locator('#edit-duration')).to_have_value('42')
@@ -1290,7 +1652,7 @@ def test_edit_modal_cancel_discards_changes(
     reset_assets: None, page: Page
 ) -> None:
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
 
     page.locator('#edit-name').fill('Never saved')
@@ -1309,15 +1671,12 @@ def test_edit_modal_cancel_discards_changes(
 @pytest.mark.django_db(transaction=True)
 def test_preview_modal_opens(reset_assets: None, page: Page) -> None:
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    expect(_library_row(page, asset_active['asset_id'])).to_be_visible()
     _disable_asset_poll(page)
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] '
-        f'button[title="Preview"]'
+    _library_row(page, asset_active['asset_id']).locator(
+        'button[title="Preview"]'
     ).click()
     _wait_alpine(
         page,
@@ -1334,15 +1693,12 @@ def test_preview_modal_renders_image_and_done_closes(
     """An image asset previews via /assets/<id>/preview inside the
     modal; the Done button drops the Alpine state again."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    expect(_library_row(page, asset_active['asset_id'])).to_be_visible()
     _disable_asset_poll(page)
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] '
-        f'button[title="Preview"]'
+    _library_row(page, asset_active['asset_id']).locator(
+        'button[title="Preview"]'
     ).click()
     _wait_alpine(
         page,
@@ -1353,6 +1709,12 @@ def test_preview_modal_renders_image_and_done_closes(
     expect(img).to_be_visible()
     src = img.get_attribute('src')
     assert src and f'/assets/{asset_active["asset_id"]}/preview' in src
+    # The file itself is downloaded from here: the rows carry no
+    # Download button of their own.
+    expect(page.locator('a.preview-download')).to_have_attribute(
+        'href', f'/assets/{asset_active["asset_id"]}/download/'
+    )
+    expect(page.locator('a.preview-download')).to_be_visible()
 
     page.get_by_role('button', name='Done').click()
     _wait_alpine(page, 'state.previewAsset', None)
@@ -1370,15 +1732,12 @@ def test_preview_iframe_is_shielded_from_a_file_drag(
     for the length of the drag instead, handing those events back to
     the page, which refuses the drop without navigating anything."""
     Asset.objects.create(**dict(asset_active, mimetype='webpage'))
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    expect(_library_row(page, asset_active['asset_id'])).to_be_visible()
     _disable_asset_poll(page)
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] '
-        f'button[title="Preview"]'
+    _library_row(page, asset_active['asset_id']).locator(
+        'button[title="Preview"]'
     ).click()
     _wait_alpine(
         page,
@@ -1387,6 +1746,8 @@ def test_preview_iframe_is_shielded_from_a_file_drag(
     )
     frame = page.locator('iframe.preview-media--frame')
     expect(frame).to_be_visible()
+    # A web page is not a file: nothing to download.
+    expect(page.locator('a.preview-download')).to_be_hidden()
 
     pointer_events = """() => getComputedStyle(
         document.querySelector('iframe.preview-media--frame')
@@ -1426,15 +1787,12 @@ def test_delete_confirm_modal_opens_with_pending_id(
     reset_assets: None, page: Page
 ) -> None:
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    expect(_library_row(page, asset_active['asset_id'])).to_be_visible()
     _disable_asset_poll(page)
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] '
-        f'button[title="Delete"]'
+    _library_row(page, asset_active['asset_id']).locator(
+        'button[title="Delete this asset"]'
     ).click()
     _wait_alpine(page, 'state.pendingDeleteId', asset_active['asset_id'])
 
@@ -1450,15 +1808,12 @@ def test_drop_over_a_dialog_says_how_to_retry(
     releasing into nothing after that reads as a file that vanished.
     The refusal names the way out instead."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    expect(_library_row(page, asset_active['asset_id'])).to_be_visible()
     _disable_asset_poll(page)
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] '
-        f'button[title="Delete"]'
+    _library_row(page, asset_active['asset_id']).locator(
+        'button[title="Delete this asset"]'
     ).click()
     _wait_alpine(page, 'state.pendingDeleteId', asset_active['asset_id'])
 
@@ -1480,24 +1835,85 @@ def test_drop_over_a_dialog_says_how_to_retry(
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
 def test_delete_confirm_removes_asset(reset_assets: None, page: Page) -> None:
+    """Confirming deletes the asset and redraws the tables in place:
+    its library row and its slot go without a page reload."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    row = _library_row(page, asset_active['asset_id'])
+    expect(row).to_be_visible()
+    expect(_slot_rows(page, asset_active['asset_id'])).to_have_count(1)
     _disable_asset_poll(page)
+    # A full page load would wipe this.
+    page.evaluate('() => { window.__sameDocument = true; }')
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] '
-        f'button[title="Delete"]'
-    ).click()
+    row.locator('button[title="Delete this asset"]').click()
     _wait_alpine(page, 'state.pendingDeleteId', asset_active['asset_id'])
-    page.locator('form[action*="/delete"] button[type="submit"]').click()
+    page.locator('.confirm-delete').click()
 
+    expect(row).to_have_count(0)
+    expect(_slot_rows(page, asset_active['asset_id'])).to_have_count(0)
+    _wait_alpine(page, 'state.pendingDeleteId', None)
     _wait_db(
         lambda: Asset.objects.count() == 0,
         description='asset removed from DB',
     )
+    assert page.evaluate('() => window.__sameDocument === true'), (
+        'the page reloaded instead of swapping the tables'
+    )
+    expect(page.locator('.app-toast--success').first).to_contain_text(
+        'Asset deleted'
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_delete_confirmation_names_where_the_asset_is_used(
+    reset_assets: None, page: Page
+) -> None:
+    """Deleting from the library is the one destructive ``x``, so the
+    confirmation says what else goes: an asset that still plays names
+    the lists it is in, and deleting it takes its slots with it. An
+    asset used nowhere gets the plain question."""
+    Asset.objects.create(**asset_active)
+    unused = _create_unused(asset_disabled)
+    used_id = asset_active['asset_id']
+    page.goto(ASSETS_URL)
+    expect(_slot_rows(page, used_id)).to_have_count(1)
+    _disable_asset_poll(page)
+    dialog = page.get_by_role('dialog', name='Delete asset?')
+    warning = dialog.locator('.modal-alert--warn')
+
+    # Used nowhere: no warning.
+    _library_row(page, unused.asset_id).locator(
+        'button[title="Delete this asset"]'
+    ).click()
+    expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text(asset_disabled['name'])
+    expect(warning).to_be_hidden()
+    dialog.get_by_role('button', name='Cancel').click()
+    expect(dialog).to_be_hidden()
+
+    # Still in Enabled: the warning names it.
+    _library_row(page, used_id).locator(
+        'button[title="Delete this asset"]'
+    ).click()
+    expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text(asset_active['name'])
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text('still used in')
+    expect(warning.locator('strong')).to_have_text('Enabled')
+
+    page.locator('.confirm-delete').click()
+
+    expect(_library_row(page, used_id)).to_have_count(0)
+    expect(page.locator(ENABLED_ROWS)).to_have_count(0)
+    expect(_library_row(page, unused.asset_id)).to_be_visible()
+    _wait_db(
+        lambda: not Asset.objects.filter(asset_id=used_id).exists(),
+        description='asset deleted',
+    )
+    assert not PlaylistItem.objects.filter(asset_id=used_id).exists()
+    assert Asset.objects.filter(asset_id=unused.asset_id).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1506,12 +1922,13 @@ def test_delete_confirm_removes_asset(reset_assets: None, page: Page) -> None:
 
 
 def _open_edit_modal(page: Page, asset_id: str) -> None:
-    """Click a row's Edit button and wait for the modal's Alpine state."""
-    expect(page.locator(f'tr[data-asset-id="{asset_id}"]')).to_be_visible()
+    """Click a library row's Edit button and wait for the modal's
+    Alpine state. Slots have no Edit button: an asset is edited in
+    one place."""
+    row = _library_row(page, asset_id)
+    expect(row).to_be_visible()
     _disable_asset_poll(page)
-    page.locator(
-        f'tr[data-asset-id="{asset_id}"] button[title="Edit"]'
-    ).click()
+    row.locator('button[title="Edit"]').click()
     _wait_alpine(page, 'state.mode', 'edit')
 
 
@@ -1567,7 +1984,7 @@ def _submit_edit_form(page: Page, asset_id: str) -> int:
     """Submit the edit form and return the HTTP status of the
     assets_update POST it fires. Either submission path is fine —
     an htmx hx-post answers 200 with the table partial, a native
-    form submit answers 302 back to home — the regression assertions
+    form submit answers 302 back to Assets — the regression assertions
     only care that the POST didn't 5xx."""
     with page.expect_response(
         lambda r: (
@@ -1595,7 +2012,7 @@ def test_edit_play_window_with_12_hour_time_picker(
         'precondition: this test exercises the 12-hour clock default'
     )
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
     _open_advanced_section(page)
 
@@ -1635,7 +2052,7 @@ def test_edit_play_days_and_clear_play_window(
             'play_time_to': '17:00:00',
         }
     )
-    page.goto(BASE_URL)
+    page.goto(ASSETS_URL)
     _open_edit_modal(page, asset_active['asset_id'])
     # Asset has a non-default play window, so Advanced auto-expands.
     expect(page.locator('#edit-play-from')).to_be_visible()
@@ -1676,18 +2093,17 @@ def test_edit_play_days_and_clear_play_window(
 @pytest.mark.django_db(transaction=True)
 def test_delete_cancel_keeps_asset(reset_assets: None, page: Page) -> None:
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    expect(_library_row(page, asset_active['asset_id'])).to_be_visible()
     _disable_asset_poll(page)
 
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] '
-        f'button[title="Delete"]'
+    _library_row(page, asset_active['asset_id']).locator(
+        'button[title="Delete this asset"]'
     ).click()
     _wait_alpine(page, 'state.pendingDeleteId', asset_active['asset_id'])
-    page.get_by_role('button', name='Cancel').click()
+    page.get_by_role('dialog', name='Delete asset?').get_by_role(
+        'button', name='Cancel'
+    ).click()
     _wait_alpine(page, 'state.pendingDeleteId', None)
 
     # Cancel fires no POST — assert the row survived directly.
@@ -1700,7 +2116,7 @@ def test_day_parted_asset_renders_schedule_chips(
     reset_assets: None, page: Page
 ) -> None:
     """A weekday-filtered, day-parted asset must render its weekday
-    and time-window chips on the table row (12-hour clock default)."""
+    and time-window chips on its library row (12-hour clock default)."""
     Asset.objects.create(
         **{
             **asset_active,
@@ -1709,8 +2125,8 @@ def test_day_parted_asset_renders_schedule_chips(
             'play_time_to': '17:30:00',
         }
     )
-    page.goto(BASE_URL)
-    row = page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
+    page.goto(ASSETS_URL)
+    row = _library_row(page, asset_active['asset_id'])
     expect(row).to_be_visible()
     for label in ('Mon', 'Wed', 'Fri'):
         expect(row.locator('.schedule-chip', has_text=label)).to_be_visible()
@@ -1722,55 +2138,63 @@ def test_day_parted_asset_renders_schedule_chips(
 
 
 # ---------------------------------------------------------------------------
-# 5. Toggle enable/disable
+# 5. Enable / disable
 # ---------------------------------------------------------------------------
+#
+# There is no enable switch. An asset plays when it holds a slot in
+# Enabled (or in a playlist that is in Enabled), so enabling is adding
+# a slot and disabling is removing the last one; ``is_enabled`` follows.
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_toggle_enables_asset(reset_assets: None, page: Page) -> None:
-    Asset.objects.create(**asset_disabled)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_disabled["asset_id"]}"]')
-    ).to_be_visible()
+def test_plus_on_library_row_adds_slot_and_enables(
+    reset_assets: None, page: Page
+) -> None:
+    """Enable is one press: ``+`` on a library row gives the asset a
+    slot at the end of Enabled and switches it on."""
+    asset = _create_unused(asset_disabled)
+    page.goto(ASSETS_URL)
+    row = _library_row(page, asset.asset_id)
+    expect(row).to_be_visible()
+    expect(page.locator(ENABLED_ROWS)).to_have_count(0)
     _disable_asset_poll(page)
 
-    # Target the activity toggle specifically — rows now also carry a
-    # bulk-select checkbox (#3046), so a bare input[type=checkbox] is
-    # ambiguous.
-    page.locator(
-        f'tr[data-asset-id="{asset_disabled["asset_id"]}"] '
-        f'.activity-toggle input[type="checkbox"]'
-    ).click()
+    row.locator('.row-add').click()
 
+    slot = _slot_rows(page, asset.asset_id)
+    expect(slot).to_have_count(1)
+    expect(slot).not_to_have_class(re.compile(r'\bis-off\b'))
+    expect(row.locator('.schedule-chip--on')).to_contain_text('Enabled')
+    expect(row.locator('.schedule-chip--disabled')).to_have_count(0)
     _wait_db(
-        lambda: (
-            Asset.objects.get(asset_id=asset_disabled['asset_id']).is_enabled
-            is True
-        ),
+        lambda: Asset.objects.get(asset_id=asset.asset_id).is_enabled is True,
         description='asset is_enabled flipped to True',
     )
+    assert _enabled_slots() == [asset.asset_id]
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
-def test_toggle_disables_asset(reset_assets: None, page: Page) -> None:
+def test_x_on_slot_removes_it_and_disables_asset(
+    reset_assets: None, page: Page
+) -> None:
+    """Disable is one press too: the ``x`` on an Enabled row removes
+    that slot, with no confirmation because nothing is lost. The asset
+    stays in the library, now switched off."""
     Asset.objects.create(**asset_active)
-    page.goto(BASE_URL)
-    expect(
-        page.locator(f'tr[data-asset-id="{asset_active["asset_id"]}"]')
-    ).to_be_visible()
+    page.goto(ASSETS_URL)
+    slot = _slot_rows(page, asset_active['asset_id'])
+    expect(slot).to_have_count(1)
     _disable_asset_poll(page)
 
-    # Target the activity toggle specifically — rows now also carry a
-    # bulk-select checkbox (#3046), so a bare input[type=checkbox] is
-    # ambiguous.
-    page.locator(
-        f'tr[data-asset-id="{asset_active["asset_id"]}"] '
-        f'.activity-toggle input[type="checkbox"]'
-    ).click()
+    slot.locator('.row-x').click()
 
+    expect(slot).to_have_count(0)
+    assert _alpine_state(page, 'state.pendingDeleteId') is None
+    row = _library_row(page, asset_active['asset_id'])
+    expect(row).to_be_visible()
+    expect(row.locator('.schedule-chip--disabled')).to_have_text('Not playing')
     _wait_db(
         lambda: (
             Asset.objects.get(asset_id=asset_active['asset_id']).is_enabled
@@ -1778,51 +2202,687 @@ def test_toggle_disables_asset(reset_assets: None, page: Page) -> None:
         ),
         description='asset is_enabled flipped to False',
     )
+    assert not PlaylistItem.objects.filter(
+        asset_id=asset_active['asset_id']
+    ).exists()
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_asset_can_hold_two_slots_and_x_removes_one_at_a_time(
+    reset_assets: None, page: Page
+) -> None:
+    """The same asset may play more than once. Each ``x`` removes one
+    slot; the asset stays on until its last slot goes, and the file is
+    kept even then."""
+    Asset.objects.create(**asset_active)
+    asset_id = asset_active['asset_id']
+    page.goto(ASSETS_URL)
+    row = _library_row(page, asset_id)
+    slots = _slot_rows(page, asset_id)
+    expect(slots).to_have_count(1)
+    _disable_asset_poll(page)
+
+    row.locator('.row-add').click()
+    expect(slots).to_have_count(2)
+    expect(row.locator('.schedule-chip--on')).to_contain_text('Enabled ×2')
+
+    slots.first.locator('.row-x').click()
+    expect(slots).to_have_count(1)
+    expect(row.locator('.schedule-chip--on')).to_have_text('Enabled')
+    assert Asset.objects.get(asset_id=asset_id).is_enabled is True
+
+    slots.first.locator('.row-x').click()
+    expect(slots).to_have_count(0)
+    expect(row).to_be_visible()
+    expect(row.locator('.schedule-chip--disabled')).to_have_text('Not playing')
+    _wait_db(
+        lambda: Asset.objects.get(asset_id=asset_id).is_enabled is False,
+        description='asset switched off with its last slot',
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_off_chip_switches_asset_back_on(
+    reset_assets: None, page: Page
+) -> None:
+    """An asset an API client switched off still holds its slot. The
+    Off chip on that row switches it back on, without adding a second
+    slot."""
+    Asset.objects.create(**asset_disabled)
+    page.goto(ASSETS_URL)
+    slot = _slot_rows(page, asset_disabled['asset_id'])
+    expect(slot).to_have_class(re.compile(r'\bis-off\b'))
+    _disable_asset_poll(page)
+
+    slot.locator('.chip-button').click()
+
+    expect(slot).not_to_have_class(re.compile(r'\bis-off\b'))
+    expect(slot.locator('.chip-button')).to_have_count(0)
+    expect(slot).to_have_count(1)
+    _wait_db(
+        lambda: (
+            Asset.objects.get(asset_id=asset_disabled['asset_id']).is_enabled
+            is True
+        ),
+        description='asset is_enabled flipped to True',
+    )
+    assert (
+        PlaylistItem.objects.filter(
+            asset_id=asset_disabled['asset_id']
+        ).count()
+        == 1
+    )
 
 
 # ---------------------------------------------------------------------------
-# 6. Drag-reorder
+# 6. Drag and drop, keyboard reorder
 # ---------------------------------------------------------------------------
+#
+# One pointer-event drag engine (board.ts) serves the three tables.
+# What a drop does depends on what is carried and where it lands: a
+# slot inside its list is reordered, a library row dropped on a list
+# gains a slot there, a slot dropped on All assets is removed.
 
 
 @pytest.mark.integration
 @pytest.mark.django_db(transaction=True)
 def test_drag_reorders_play_order(reset_assets: None, page: Page) -> None:
-    """The vanilla pointer-events drag we replaced SortableJS with
-    must move both the visible row and the persisted play_order."""
+    """Dragging a slot inside Enabled must move both the visible row
+    and the persisted order: the Default playlist's item positions,
+    mirrored to ``Asset.play_order`` for the API versions that still
+    speak it."""
     Asset.objects.create(**asset_active)
     Asset.objects.create(**asset_active_2)
-    page.goto(BASE_URL)
-    expect(page.locator('#active-rows tr')).to_have_count(2)
+    first, second = asset_active['asset_id'], asset_active_2['asset_id']
+    page.goto(ASSETS_URL)
+    _expect_enabled_order(page, [first, second])
     _disable_asset_poll(page)
 
-    initial = page.locator('#active-rows tr').evaluate_all(
-        'rows => rows.map(r => r.dataset.assetId)'
-    )
-    assert initial == [
-        asset_active['asset_id'],
-        asset_active_2['asset_id'],
-    ]
+    _begin_drag(page, _slot_rows(page, first).locator('[data-drag-handle]'))
+    # The lower half of the last row: drop after it.
+    _drag_over(page, _slot_rows(page, second), fraction=0.75)
+    expect(page.locator('.playlist-drop-line')).to_be_visible()
+    page.mouse.up()
 
-    _drag_handle_to_row(
-        page, asset_active['asset_id'], asset_active_2['asset_id']
+    _expect_enabled_order(page, [second, first])
+    _wait_db(
+        lambda: _enabled_slots() == [second, first],
+        description='slot order persisted',
     )
-    page.wait_for_timeout(1500)  # POST + htmx refresh-assets refetch
-
-    updated = page.locator('#active-rows tr').evaluate_all(
-        'rows => rows.map(r => r.dataset.assetId)'
-    )
-    assert updated == [
-        asset_active_2['asset_id'],
-        asset_active['asset_id'],
-    ]
-    a = Asset.objects.get(asset_id=asset_active['asset_id'])
-    b = Asset.objects.get(asset_id=asset_active_2['asset_id'])
+    a = Asset.objects.get(asset_id=first)
+    b = Asset.objects.get(asset_id=second)
     assert b.play_order < a.play_order
 
 
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_drag_library_row_into_enabled_adds_slot_at_drop_position(
+    reset_assets: None, page: Page
+) -> None:
+    """Dragging an asset up out of All assets enables it, and it lands
+    where it was dropped, not at the end."""
+    Asset.objects.create(**asset_active)
+    Asset.objects.create(**asset_active_2)
+    unused = _create_unused(asset_disabled)
+    first, second = asset_active['asset_id'], asset_active_2['asset_id']
+    page.goto(ASSETS_URL)
+    _expect_enabled_order(page, [first, second])
+    _disable_asset_poll(page)
+
+    _begin_drag(
+        page,
+        _library_row(page, unused.asset_id).locator('[data-drag-handle]'),
+    )
+    # The upper half of the second row: drop between the two.
+    _drag_over(page, _slot_rows(page, second), fraction=0.25)
+    # The pill under the pointer says what the drop will do.
+    expect(page.locator('.playlist-drag-ghost')).to_have_text(
+        f'+ {unused.name}'
+    )
+    expect(page.locator('.playlist-drop-line')).to_be_visible()
+    page.mouse.up()
+
+    _expect_enabled_order(page, [first, unused.asset_id, second])
+    _wait_db(
+        lambda: _enabled_slots() == [first, unused.asset_id, second],
+        description='slot added at the drop position',
+    )
+    assert Asset.objects.get(asset_id=unused.asset_id).is_enabled is True
+    # It is still in the library, once, and no longer "Not playing".
+    row = _library_row(page, unused.asset_id)
+    expect(row).to_have_count(1)
+    expect(row.locator('.schedule-chip--on')).to_contain_text('Enabled')
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_drag_slot_onto_all_assets_removes_it_and_keeps_asset(
+    reset_assets: None, page: Page
+) -> None:
+    """Dragging a slot down onto All assets takes it out of Enabled.
+    Only the slot goes: the asset and its file stay in the library."""
+    Asset.objects.create(**asset_active)
+    Asset.objects.create(**asset_active_2)
+    first, second = asset_active['asset_id'], asset_active_2['asset_id']
+    page.goto(ASSETS_URL)
+    _expect_enabled_order(page, [first, second])
+    _disable_asset_poll(page)
+
+    _begin_drag(page, _slot_rows(page, first).locator('[data-drag-handle]'))
+    _drag_over(page, _library_row(page, second))
+    # The whole section lights up as "remove", and the pill says so.
+    expect(page.locator('#library-section')).to_have_class(
+        re.compile(r'\bis-drop-remove\b')
+    )
+    expect(page.locator('.playlist-drag-ghost')).to_have_text(
+        f'Remove {asset_active["name"]}'
+    )
+    page.mouse.up()
+
+    _expect_enabled_order(page, [second])
+    row = _library_row(page, first)
+    expect(row).to_be_visible()
+    expect(row.locator('.schedule-chip--disabled')).to_have_text('Not playing')
+    expect(page.locator(LIBRARY_ROWS)).to_have_count(2)
+    _wait_db(
+        lambda: _enabled_slots() == [second],
+        description='slot removed',
+    )
+    kept = Asset.objects.get(asset_id=first)
+    assert kept.is_enabled is False
+    assert Asset.objects.get(asset_id=second).is_enabled is True
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_arrow_keys_reorder_enabled(reset_assets: None, page: Page) -> None:
+    """The same reorder without a pointer (WCAG 2.1.1): with a row's
+    grip focused, ArrowDown / ArrowUp move it one place. Focus follows
+    the row through the swap, so the key can be pressed again, and the
+    move is announced."""
+    Asset.objects.create(**asset_active)
+    Asset.objects.create(**asset_active_2)
+    first, second = asset_active['asset_id'], asset_active_2['asset_id']
+    page.goto(ASSETS_URL)
+    _expect_enabled_order(page, [first, second])
+    _disable_asset_poll(page)
+    handle = _slot_rows(page, first).locator('[data-drag-handle]')
+
+    handle.focus()
+    page.keyboard.press('ArrowDown')
+    _expect_enabled_order(page, [second, first])
+    expect(page.locator('#reorder-status')).to_have_text(
+        f'{asset_active["name"]} moved down, now 2 of 2'
+    )
+    expect(handle).to_be_focused()
+
+    page.keyboard.press('ArrowUp')
+    _expect_enabled_order(page, [first, second])
+    _wait_db(
+        lambda: _enabled_slots() == [first, second],
+        description='keyboard order persisted',
+    )
+
+
 # ---------------------------------------------------------------------------
-# 7. Other pages
+# 7. Bulk bar
+# ---------------------------------------------------------------------------
+#
+# Every row has a tickbox. Ticked slots get Remove / Duplicate / Move /
+# Copy; ticked library rows get Add to / Edit / Delete. Ticking one
+# kind clears the other, so the bar never has to guess what a button
+# applies to.
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_bulk_remove_takes_ticked_slots_out_of_enabled(
+    reset_assets: None, page: Page
+) -> None:
+    """Tick two Enabled rows, press Remove: both slots go, the third
+    stays, and all three assets are still in the library."""
+    seeds = home_seed_assets()[:3]
+    for spec in seeds:
+        Asset.objects.create(**spec)
+    ticked = [spec['asset_id'] for spec in seeds[:2]]
+    kept = seeds[2]['asset_id']
+    page.goto(ASSETS_URL)
+    _expect_enabled_order(page, [*ticked, kept])
+    _disable_asset_poll(page)
+
+    for asset_id in ticked:
+        _slot_rows(page, asset_id).locator('input.playlist-check').check()
+    bar = page.locator('.bulk-bar')
+    expect(bar).to_be_visible()
+    expect(bar.locator('.bulk-bar__count')).to_contain_text('2 rows')
+    bar.locator('button:has-text("Remove")').click()
+
+    _expect_enabled_order(page, [kept])
+    # The selection is spent, so the bar steps aside.
+    expect(bar).to_be_hidden()
+    expect(page.locator(LIBRARY_ROWS)).to_have_count(3)
+    for asset_id in ticked:
+        expect(
+            _library_row(page, asset_id).locator('.schedule-chip--disabled')
+        ).to_have_text('Not playing')
+    _wait_db(
+        lambda: _enabled_slots() == [kept],
+        description='ticked slots removed',
+    )
+    assert Asset.objects.count() == 3
+    assert not Asset.objects.filter(
+        asset_id__in=ticked, is_enabled=True
+    ).exists()
+    assert Asset.objects.get(asset_id=kept).is_enabled is True
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_bulk_add_to_puts_ticked_library_row_in_enabled(
+    reset_assets: None, page: Page
+) -> None:
+    """Tick a library row, press Add to: the asset gains a slot in the
+    chosen list, which starts out as Enabled."""
+    Asset.objects.create(**asset_active)
+    unused = _create_unused(asset_disabled)
+    first = asset_active['asset_id']
+    page.goto(ASSETS_URL)
+    _expect_enabled_order(page, [first])
+    _disable_asset_poll(page)
+    bar = page.locator('.bulk-bar')
+
+    # Ticking one kind clears the other: a slot first, then an asset.
+    slot_check = _slot_rows(page, first).locator('input.playlist-check')
+    slot_check.check()
+    expect(bar.locator('.bulk-bar__count')).to_contain_text('1 row')
+    _library_row(page, unused.asset_id).locator('input.playlist-check').check()
+    expect(slot_check).not_to_be_checked()
+    expect(bar.locator('.bulk-bar__count')).to_contain_text('1 asset')
+
+    target = page.locator('#bulk-add-target')
+    expect(target).to_be_visible()
+    expect(target).to_have_value(get_default_playlist().playlist_id)
+    expect(target.locator('option:checked')).to_have_text('Enabled')
+    bar.locator('button:has-text("Add to")').click()
+
+    _expect_enabled_order(page, [first, unused.asset_id])
+    expect(bar).to_be_hidden()
+    _wait_db(
+        lambda: Asset.objects.get(asset_id=unused.asset_id).is_enabled is True,
+        description='added asset switched on',
+    )
+    assert _enabled_slots() == [first, unused.asset_id]
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_bulk_delete_removes_ticked_assets(
+    reset_assets: None, page: Page
+) -> None:
+    """Tick library rows, press Delete, confirm: the assets go for
+    good, out of Enabled as well, and an unticked one is untouched."""
+    Asset.objects.create(**asset_active)
+    Asset.objects.create(**asset_active_2)
+    unused = _create_unused(asset_disabled)
+    doomed = [asset_active['asset_id'], unused.asset_id]
+    kept = asset_active_2['asset_id']
+    page.goto(ASSETS_URL)
+    expect(page.locator(LIBRARY_ROWS)).to_have_count(3)
+    _disable_asset_poll(page)
+
+    for asset_id in doomed:
+        _library_row(page, asset_id).locator('input.playlist-check').check()
+    bar = page.locator('.bulk-bar')
+    expect(bar.locator('.bulk-bar__count')).to_contain_text('2 assets')
+    bar.locator('button:has-text("Delete")').click()
+    dialog = page.get_by_role('dialog', name='Delete selected assets?')
+    expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text('2 assets')
+    page.locator('.confirm-bulk-delete').click()
+
+    expect(page.locator(LIBRARY_ROWS)).to_have_count(1)
+    expect(_library_row(page, kept)).to_be_visible()
+    _expect_enabled_order(page, [kept])
+    expect(dialog).to_be_hidden()
+    expect(bar).to_be_hidden()
+    _wait_db(
+        lambda: (
+            list(Asset.objects.values_list('asset_id', flat=True)) == [kept]
+        ),
+        description='ticked assets deleted',
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. Playlists
+# ---------------------------------------------------------------------------
+#
+# A playlist is a reusable group, edited in its card under Playlists.
+# It plays when it is in Enabled, where it is one row: a reference to
+# the card, not a second copy of its content.
+
+
+def _open_card(card: Locator) -> None:
+    """Expand a playlist card if it is closed. ``aria-expanded`` is
+    bound by Alpine, so wait for it to exist before reading it: right
+    after a swap it is not there yet."""
+    title = card.locator('.playlist-card__title').first
+    expect(title).to_have_attribute('aria-expanded', re.compile('true|false'))
+    if title.get_attribute('aria-expanded') == 'false':
+        title.click()
+    expect(title).to_have_attribute('aria-expanded', 'true')
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_playlist_create_switch_on_and_take_out(
+    reset_assets: None, page: Page
+) -> None:
+    """Create a playlist: it starts out of Enabled. Its switch puts
+    it in, as one ``.playlist-ref`` row. The ``x`` on that row takes
+    it back out and keeps the playlist under Playlists."""
+    page.goto(ASSETS_URL)
+    expect(page.locator(PLAYLIST_CARDS)).to_have_count(0)
+    _disable_asset_poll(page)
+
+    form = page.locator('#playlist-create-form')
+    form.locator('input[name="name"]').fill('Lobby loop')
+    form.locator('button[type="submit"]').click()
+
+    cards = page.locator(PLAYLIST_CARDS)
+    expect(cards).to_have_count(1)
+    playlist = Playlist.objects.get(name='Lobby loop')
+    assert playlist.is_enabled is False
+    card = page.locator(f'#playlist-{playlist.playlist_id}')
+    expect(card.locator('.playlist-card__title h3')).to_have_text('Lobby loop')
+    expect(card.locator('.schedule-chip--disabled')).to_have_text(
+        'Not playing'
+    )
+    refs = page.locator(f'{ENABLED_ROWS}.playlist-ref')
+    expect(refs).to_have_count(0)
+    # The name box is ready for the next one.
+    expect(form.locator('input[name="name"]')).to_have_value('')
+
+    card.locator('.activity-toggle input').click()
+
+    expect(refs).to_have_count(1)
+    expect(refs).to_have_attribute('data-playlist', playlist.playlist_id)
+    expect(refs.locator('.playlist-ref__link')).to_have_text('Lobby loop')
+    expect(card.locator('.schedule-chip--on')).to_contain_text('In Enabled')
+    expect(card.locator('.activity-toggle input')).to_be_checked()
+    _wait_db(
+        lambda: Playlist.objects.get(pk=playlist.pk).is_enabled is True,
+        description='playlist switched on',
+    )
+
+    refs.locator('.row-x').click()
+
+    expect(refs).to_have_count(0)
+    expect(cards).to_have_count(1)
+    expect(card.locator('.schedule-chip--disabled')).to_have_text(
+        'Not playing'
+    )
+    expect(card.locator('.activity-toggle input')).not_to_be_checked()
+    _wait_db(
+        lambda: Playlist.objects.get(pk=playlist.pk).is_enabled is False,
+        description='playlist taken out of Enabled',
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_drag_asset_into_playlist_and_x_takes_it_out(
+    reset_assets: None, page: Page
+) -> None:
+    """A library row dropped on a playlist's header gains a slot in
+    that playlist (not in Enabled). The ``x`` on that slot removes it
+    from the playlist and nothing else: the asset stays in the
+    library."""
+    playlist = Playlist.objects.create(name='Lobby loop', is_enabled=False)
+    append_playlist_to_default(playlist)
+    unused = _create_unused(asset_disabled)
+    page.goto(ASSETS_URL)
+    card = page.locator(f'#playlist-{playlist.playlist_id}')
+    expect(card).to_be_visible()
+    _disable_asset_poll(page)
+
+    _begin_drag(
+        page,
+        _library_row(page, unused.asset_id).locator('[data-drag-handle]'),
+    )
+    head = card.locator('.playlist-head')
+    _drag_over(page, head)
+    expect(head).to_have_class(re.compile(r'\bis-drop-into\b'))
+    page.mouse.up()
+
+    _wait_db(
+        lambda: (
+            PlaylistItem.objects.filter(
+                playlist=playlist, asset_id=unused.asset_id
+            ).count()
+            == 1
+        ),
+        description='slot added to the playlist',
+    )
+    row = _library_row(page, unused.asset_id)
+    # Grey, not green: the playlist is not in Enabled, so the asset is
+    # kept in it but is not on screen.
+    expect(row.locator('.schedule-chip--disabled')).to_contain_text(
+        'Lobby loop'
+    )
+    expect(row.locator('.schedule-chip--on')).to_have_count(0)
+    expect(_slot_rows(page, unused.asset_id)).to_have_count(0)
+    _open_card(card)
+    slot = card.locator(f'li.slot-row[data-asset-id="{unused.asset_id}"]')
+    expect(slot).to_be_visible()
+
+    slot.locator('.row-x').click()
+
+    expect(slot).to_have_count(0)
+    expect(row).to_be_visible()
+    expect(row.locator('.schedule-chip--disabled')).to_have_text('Not playing')
+    _wait_db(
+        lambda: (
+            not PlaylistItem.objects.filter(asset_id=unused.asset_id).exists()
+        ),
+        description='slot removed from the playlist',
+    )
+    assert Asset.objects.filter(asset_id=unused.asset_id).exists()
+    assert Playlist.objects.filter(pk=playlist.pk).exists()
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_old_playlists_address_lands_on_assets(
+    reset_assets: None, page: Page
+) -> None:
+    """The Playlists page is gone; its address is kept for bookmarks
+    and lands on the Playlists table of the Assets tab."""
+    page.goto(f'{BASE_URL}/playlists/')
+    expect(page).to_have_url(f'{ASSETS_URL}#playlists')
+    expect(
+        page.get_by_role('heading', name='Assets', exact=True)
+    ).to_be_visible()
+    expect(page.locator('#playlists')).to_be_in_viewport()
+
+
+# ---------------------------------------------------------------------------
+# 9. Playing tab
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_playing_page_shows_the_sequence_read_only(
+    reset_assets: None, page: Page
+) -> None:
+    """The Playing tab lists Enabled as plain rows: no grips, no
+    tickboxes, no editors, no ``x``. A playlist is one row whose
+    chevron shows what is inside it, and it stays open across the
+    tab's own refresh."""
+    Asset.objects.create(**asset_active)
+    nested = Asset.objects.create(**asset_active_2)
+    playlist = Playlist.objects.create(name='Lobby loop', is_enabled=True)
+    append_playlist_to_default(playlist)
+    # Move the second asset's slot out of Enabled and into the playlist.
+    PlaylistItem.objects.filter(asset=nested).update(
+        playlist=playlist, position=0
+    )
+
+    page.goto(PLAYING_URL)
+    playing = page.locator('#playing')
+    rows = playing.locator(
+        'ol.playing-list:not(.playing-list--nested) > li.playing-row'
+    )
+    expect(rows).to_have_count(2)
+    expect(rows.nth(0)).to_contain_text(asset_active['name'])
+    expect(rows.nth(1)).to_have_class(re.compile(r'\bplaying-row--playlist\b'))
+    expect(rows.nth(1).locator('.playing-row__title').first).to_have_text(
+        'Lobby loop'
+    )
+    expect(rows.nth(1)).to_contain_text('Playlist · 1 item')
+
+    for editing in (
+        '[data-drag-handle]',
+        '.inline-edit',
+        'input[type="checkbox"]',
+        'input[type="text"]',
+        'input[type="number"]',
+        '.row-x',
+        '.row-add',
+    ):
+        expect(playing.locator(editing)).to_have_count(0)
+
+    toggle = rows.nth(1).locator('.playing-row__line--toggle')
+    children = rows.nth(1).locator('ol.playing-list--nested > li.playing-row')
+    expect(children).to_have_count(1)
+    expect(toggle).to_have_attribute('aria-expanded', 'false')
+    expect(children).to_be_hidden()
+
+    toggle.click()
+    expect(toggle).to_have_attribute('aria-expanded', 'true')
+    expect(children).to_be_visible()
+    expect(children).to_contain_text(asset_active_2['name'])
+
+    # The tab redraws itself every 5 s. Force one redraw now and wait
+    # until the marked (old) markup is gone: the row must still be
+    # open in the new one.
+    toggle.evaluate("el => el.setAttribute('data-before-swap', '1')")
+    page.evaluate("() => window.htmx.trigger(document.body, 'refresh-assets')")
+    expect(playing.locator('[data-before-swap]')).to_have_count(0)
+    expect(toggle).to_have_attribute('aria-expanded', 'true')
+    expect(children).to_be_visible()
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ('title', 'expected_command'),
+    [
+        ('Play the next item', 'next'),
+        ('Play the previous item', 'previous'),
+    ],
+    ids=['next', 'previous'],
+)
+def test_skip_buttons_publish_correct_command(
+    reset_assets: None,
+    page: Page,
+    title: str,
+    expected_command: str,
+) -> None:
+    """Regression for #2821: clicking Next / Previous on the Playing
+    tab must publish the bare ``next`` / ``previous`` token on the
+    ``anthias.viewer`` Redis channel — that's what the viewer's
+    command dispatch table (src/anthias_viewer/__init__.py — ``commands``)
+    keys on. A previous revision sent ``asset_<command>`` instead,
+    which fell through to the ``unknown`` handler so the buttons
+    silently no-op'd in production despite returning a clean 302."""
+    import redis as _redis
+
+    Asset.objects.create(**asset_active)
+
+    # Subscribe to the viewer channel BEFORE clicking. Using a
+    # directly-constructed client (not connect_to_redis) bypasses the
+    # autouse fake in conftest.py — uvicorn is a separate process and
+    # publishes against the real broker either way.
+    # ``pubsub`` typed as Any because redis-py's stubs don't expose
+    # get_message / unsubscribe on the PubSub class (matches the
+    # workaround in src/anthias_viewer/messaging.py).
+    client: Any = _redis.Redis(
+        host='redis', port=6379, db=0, decode_responses=True
+    )
+    sub: Any = client.pubsub()
+    try:
+        sub.subscribe('anthias.viewer')
+        # Wait for the SUBSCRIBE ack frame before clicking — otherwise
+        # uvicorn can publish faster than the broker registers the
+        # subscription, and the test races. ``get_message`` returning
+        # ``None`` just means no frame arrived in this poll window;
+        # keep polling until the deadline rather than breaking out
+        # early.
+        subscribed = False
+        deadline = monotonic() + 5.0
+        while monotonic() < deadline:
+            msg = sub.get_message(timeout=0.2)
+            if msg is None:
+                continue
+            if msg.get('type') == 'subscribe':
+                subscribed = True
+                break
+        assert subscribed, 'redis SUBSCRIBE ack never arrived'
+
+        page.goto(PLAYING_URL)
+        expect(
+            page.get_by_role('heading', name='Playing', exact=True)
+        ).to_be_visible()
+
+        btn = page.locator(f'#playing button[title="{title}"]')
+        expect(btn).to_be_visible()
+        btn.click()
+        # The press swaps the tab's body in place; the page stays.
+        expect(
+            page.get_by_role('heading', name='Playing', exact=True)
+        ).to_be_visible()
+        expect(page.locator('#playing')).to_be_visible()
+
+        seen: list[str] = []
+        published: str | None = None
+        deadline = monotonic() + 5.0
+        while monotonic() < deadline:
+            msg = sub.get_message(timeout=0.5)
+            if msg is None:
+                continue
+            if msg.get('type') != 'message':
+                continue
+            data = msg.get('data')
+            if not (isinstance(data, str) and data.startswith('viewer ')):
+                continue
+            command = data[len('viewer ') :]
+            seen.append(command)
+            # The now-playing card polls over the same channel
+            # (``viewer playback_state&<correlation-id>``, formerly
+            # ``current_asset_id&…``) whenever the Playing tab renders,
+            # so its frames can interleave with the button's publish —
+            # skip them instead of asserting on the first frame that
+            # happens to arrive.
+            if command.startswith(('current_asset_id', 'playback_state')):
+                continue
+            published = command
+            break
+        assert published == expected_command, (
+            f'expected viewer publish {expected_command!r}, '
+            f'got {published!r} (saw {seen!r})'
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            sub.unsubscribe()
+            sub.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Other pages
 # ---------------------------------------------------------------------------
 
 
@@ -1887,19 +2947,33 @@ def test_settings_form_persists_default_duration(
 def test_navbar_links_navigate(reset_assets: None, page: Page) -> None:
     """The top-nav tabs must reach their pages (Integrations is
     balena-gated and absent in the test container)."""
-    page.goto(BASE_URL)
-    page.locator('nav.app-nav').get_by_role('link', name='Settings').click()
+    page.goto(PLAYING_URL)
+    # Scoped to the navbar: the Playing tab's own text links to Assets
+    # too. Not exact=True: the tabler icon's ::before glyph joins the
+    # link's accessible name.
+    nav = page.locator('nav.app-nav')
+    nav.get_by_role('link', name='Settings').click()
     expect(
         page.get_by_role('heading', name='Settings', exact=True)
     ).to_be_visible()
-    page.get_by_role('link', name='System info').click()
+    nav.get_by_role('link', name='System info').click()
     expect(page.get_by_role('heading', name='System Info')).to_be_visible()
-    # Not exact=True: the tabler icon's ::before glyph joins the
-    # link's accessible name.
-    page.get_by_role('link', name='Schedule').click()
+    nav.get_by_role('link', name='Assets').click()
     expect(
-        page.get_by_role('heading', name='Live Overview and Asset Management')
+        page.get_by_role('heading', name='Assets', exact=True)
     ).to_be_visible()
+    expect(page).to_have_url(ASSETS_URL)
+    expect(nav.get_by_role('link', name='Assets')).to_have_attribute(
+        'aria-current', 'page'
+    )
+    nav.get_by_role('link', name='Playing').click()
+    expect(
+        page.get_by_role('heading', name='Playing', exact=True)
+    ).to_be_visible()
+    expect(page).to_have_url(PLAYING_URL)
+    expect(nav.get_by_role('link', name='Playing')).to_have_attribute(
+        'aria-current', 'page'
+    )
 
 
 def _save_settings_form(page: Page) -> None:
@@ -1940,7 +3014,7 @@ def test_24_hour_clock_play_window_end_to_end(
     try:
         _set_clock_toggle(page, use_24h=True)
 
-        page.goto(BASE_URL)
+        page.goto(ASSETS_URL)
         _open_edit_modal(page, asset_active['asset_id'])
         _open_advanced_section(page)
 
@@ -2138,115 +3212,8 @@ def test_system_info_page_renders(
     marketing_screenshot('system-info')
 
 
-@pytest.mark.integration
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize(
-    ('selector', 'expected_command'),
-    [
-        ('form[action*="control/next"] button[type="submit"]', 'next'),
-        ('form[action*="control/previous"] button[type="submit"]', 'previous'),
-    ],
-)
-def test_skip_buttons_publish_correct_command(
-    reset_assets: None,
-    page: Page,
-    selector: str,
-    expected_command: str,
-) -> None:
-    """Regression for #2821: clicking Next / Previous on the home page
-    must publish the bare ``next`` / ``previous`` token on the
-    ``anthias.viewer`` Redis channel — that's what the viewer's
-    command dispatch table (src/anthias_viewer/__init__.py — ``commands``)
-    keys on. A previous revision sent ``asset_<command>`` instead,
-    which fell through to the ``unknown`` handler so the buttons
-    silently no-op'd in production despite returning a clean 302."""
-    import redis as _redis
-
-    Asset.objects.create(**asset_active)
-
-    # Subscribe to the viewer channel BEFORE clicking. Using a
-    # directly-constructed client (not connect_to_redis) bypasses the
-    # autouse fake in conftest.py — uvicorn is a separate process and
-    # publishes against the real broker either way.
-    # ``pubsub`` typed as Any because redis-py's stubs don't expose
-    # get_message / unsubscribe on the PubSub class (matches the
-    # workaround in src/anthias_viewer/messaging.py).
-    client: Any = _redis.Redis(
-        host='redis', port=6379, db=0, decode_responses=True
-    )
-    sub: Any = client.pubsub()
-    try:
-        sub.subscribe('anthias.viewer')
-        # Wait for the SUBSCRIBE ack frame before clicking — otherwise
-        # uvicorn can publish faster than the broker registers the
-        # subscription, and the test races. ``get_message`` returning
-        # ``None`` just means no frame arrived in this poll window;
-        # keep polling until the deadline rather than breaking out
-        # early.
-        subscribed = False
-        deadline = monotonic() + 5.0
-        while monotonic() < deadline:
-            msg = sub.get_message(timeout=0.2)
-            if msg is None:
-                continue
-            if msg.get('type') == 'subscribe':
-                subscribed = True
-                break
-        assert subscribed, 'redis SUBSCRIBE ack never arrived'
-
-        page.goto(BASE_URL)
-        expect(
-            page.get_by_role(
-                'heading', name='Live Overview and Asset Management'
-            )
-        ).to_be_visible()
-        _disable_asset_poll(page)
-
-        btn = page.locator(selector)
-        expect(btn).to_be_visible()
-        btn.click()
-        expect(
-            page.get_by_role(
-                'heading', name='Live Overview and Asset Management'
-            )
-        ).to_be_visible()
-
-        seen: list[str] = []
-        published: str | None = None
-        deadline = monotonic() + 5.0
-        while monotonic() < deadline:
-            msg = sub.get_message(timeout=0.5)
-            if msg is None:
-                continue
-            if msg.get('type') != 'message':
-                continue
-            data = msg.get('data')
-            if not (isinstance(data, str) and data.startswith('viewer ')):
-                continue
-            command = data[len('viewer ') :]
-            seen.append(command)
-            # The now-playing banner polls over the same channel
-            # (``viewer playback_state&<correlation-id>``, formerly
-            # ``current_asset_id&…``) whenever the home page renders,
-            # so its frames can interleave with the button's publish —
-            # skip them instead of asserting on the first frame that
-            # happens to arrive.
-            if command.startswith(('current_asset_id', 'playback_state')):
-                continue
-            published = command
-            break
-        assert published == expected_command, (
-            f'expected viewer publish {expected_command!r}, '
-            f'got {published!r} (saw {seen!r})'
-        )
-    finally:
-        with contextlib.suppress(Exception):
-            sub.unsubscribe()
-            sub.close()
-
-
 # ---------------------------------------------------------------------------
-# 8. Display power (experimental, HDMI-CEC) — issue #2575
+# 11. Display power (experimental, HDMI-CEC) — issue #2575
 # ---------------------------------------------------------------------------
 #
 # The section is gated on cec_available(), which enumerates /dev/cec*

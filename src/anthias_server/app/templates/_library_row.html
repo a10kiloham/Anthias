@@ -1,0 +1,101 @@
+{% load asset_filters %}
+{% comment %} One asset in the "All assets" table. Expects `asset`
+   and `row` = {asset, uses, use_summary} from page_context.assets().
+   The name, duration and loops here are the asset's own: the name
+   shows everywhere the asset is used, and the timing is what a new
+   slot starts from. The x deletes the asset itself, behind the
+   confirmation in assets.html. {% endcomment %}
+{% url 'anthias_app:assets_inline_update' asset_id=asset.asset_id as inline_url %}
+{% with pills=asset|schedule_pills %}
+<li class="playlist-row library-row{% if not row.uses %} is-unused{% endif %}"
+    data-asset-id="{{ asset.asset_id }}" data-kind="library"
+    data-name="{{ asset.name|default:''|lower }}"
+    data-processing="{{ asset.is_processing|yesno:'true,false' }}"
+    data-duration="{{ asset.duration|default:0 }}"
+    x-show="libraryMatches($el.dataset.name)">
+  <div class="playlist-row__line">
+    <button type="button" class="drag-handle" data-drag-handle
+            title="Drag into Enabled or a playlist to play it. Drag up or down to rearrange."
+            aria-label="Move {{ asset.name|default:'asset' }}: drag, or press the up or down arrow">
+      <i class="ti ti-grip-vertical" aria-hidden="true"></i>
+    </button>
+    <input type="checkbox" class="app-check-input playlist-check" data-select-asset="{{ asset.asset_id }}"
+           aria-label="Select {{ asset.name|default:'asset' }}">
+    {% include "_asset_thumb.html" with asset=asset %}
+    <span class="playlist-row__name">
+      <span class="playlist-row__title">
+        {% include "_inline_edit.html" with url=inline_url field='name' value=asset.name kind='text' label='Asset name' title='Click to rename. The name changes everywhere this asset is used.' %}
+      </span>
+      {% with address=asset|asset_address %}{% if address %}
+      <span class="library-row__address" title="{{ address }}">{{ address }}</span>
+      {% endif %}{% endwith %}
+      <span class="library-row__meta">
+        {% for use in row.uses %}
+        {% comment %} Green when that list is on screen; grey for a
+           playlist that is not in Enabled, so an asset that is only
+           parked somewhere never reads as playing. {% endcomment %}
+        <span class="schedule-chip {% if use.plays %}schedule-chip--on{% else %}schedule-chip--disabled{% endif %}"
+              title="{% if use.is_enabled_list %}In Enabled{% else %}In the playlist {{ use.label }}{% if not use.plays %}, which is not playing{% endif %}{% endif %}{% if use.count > 1 %}, {{ use.count }} times{% endif %}">
+          <i class="ti {% if use.is_enabled_list %}ti-player-play{% else %}ti-playlist{% endif %}" aria-hidden="true"></i>
+          {{ use.label }}{% if use.count > 1 %} ×{{ use.count }}{% endif %}
+        </span>
+        {% empty %}
+        <span class="schedule-chip schedule-chip--disabled" title="Not in Enabled and not in any playlist">Not playing</span>
+        {% endfor %}
+        {% include "_slot_status.html" with asset=asset slotted=row.uses %}
+        {% for pill in pills %}
+        <span class="schedule-chip schedule-chip--{{ pill.kind }}">
+          {% if pill.kind == 'time' %}<i class="ti ti-clock" aria-hidden="true"></i>
+          {% else %}<i class="ti ti-calendar-event" aria-hidden="true"></i>{% endif %}
+          <span>{{ pill.label }}</span>
+        </span>
+        {% endfor %}
+        {% if asset|is_interactive_asset %}
+        <span class="schedule-chip" title="Interactive: people can use this page on a touchscreen">
+          <i class="ti ti-hand-finger" aria-hidden="true"></i><span>Touch</span>
+        </span>
+        {% if asset.touch_home %}
+        <span class="schedule-chip" title="Start here on touch: a touch on any other asset jumps here">
+          <i class="ti ti-home" aria-hidden="true"></i><span>Touch home</span>
+        </span>
+        {% endif %}
+        {% endif %}
+      </span>
+    </span>
+    <span class="playlist-row__timing">
+      <span class="playlist-items__timing">
+        {% include "_inline_edit.html" with url=inline_url field='duration' unit='sec' value=asset.duration|default:0 display=asset.duration|humanize_duration kind='number' min=0 max=asset.natural_duration_s label='Seconds on screen' title='Click to change how long it plays. Slots without their own time follow this.' %}
+      </span>
+      <span class="playlist-items__timing">
+        {% include "_inline_edit.html" with url=inline_url field='loops' unit='×' value=asset|asset_loops suffix='×' kind='number' min=1 max=loops_max label='Plays in a row' title='Click to change how many times it plays in a row. Slots without their own count follow this.' %}
+      </span>
+    </span>
+    <span class="playlist-items__actions">
+      <form method="post" class="inline m-0"
+            action="{% url 'anthias_app:playlist_items_action' %}"
+            hx-post="{% url 'anthias_app:playlist_items_action' %}"
+            hx-target="#asset-table" hx-swap="outerHTML">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="add">
+        <input type="hidden" name="ids" value="{{ asset.asset_id }}">
+        <input type="hidden" name="target_playlist_id" value="{{ default_playlist.playlist_id }}">
+        <button type="submit" class="app-btn app-btn-icon row-add"
+                title="Add to Enabled{% if row.uses %} (once more){% endif %}"
+                aria-label="Add {{ asset.name|default:'asset' }} to Enabled"
+                {% if asset.is_processing %}disabled{% endif %}>
+          <i class="ti ti-plus" aria-hidden="true"></i>
+        </button>
+      </form>
+      <button type="button" class="app-btn app-btn-icon" title="Preview"
+              aria-label="Preview {{ asset.name|default:'asset' }}"
+              @click='openPreview({{ asset|to_json }})'><i class="ti ti-eye" aria-hidden="true"></i></button>
+      <button type="button" class="app-btn app-btn-icon" title="Edit"
+              aria-label="Edit {{ asset.name|default:'asset' }}"
+              @click='openEdit({{ asset|to_json }})'><i class="ti ti-pencil" aria-hidden="true"></i></button>
+      <button type="button" class="app-btn app-btn-icon row-x" title="Delete this asset"
+              aria-label="Delete {{ asset.name|default:'asset' }}"
+              @click="openDelete('{{ asset.asset_id }}', '{{ asset.name|default:''|escapejs }}', '{{ row.use_summary|escapejs }}')"><i class="ti ti-trash" aria-hidden="true"></i></button>
+    </span>
+  </div>
+</li>
+{% endwith %}

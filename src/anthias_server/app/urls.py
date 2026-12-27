@@ -21,6 +21,12 @@ urlpatterns = [
     path('managed/', views.managed, name='managed'),
     path('managed/leave/', views.managed_leave, name='managed_leave'),
     path('', views.home, name='home'),
+    path('assets/', views.assets_page, name='assets'),
+    path(
+        '_partials/playing/',
+        views.playing_partial,
+        name='playing_partial',
+    ),
     path('system-info/', views.system_info, name='system_info'),
     path('integrations/', views.integrations, name='integrations'),
     path('settings/', views.settings_view, name='settings'),
@@ -176,6 +182,11 @@ urlpatterns = [
     path('apps/install/', views.assets_create_app, name='assets_create_app'),
     path('assets/upload/', views.assets_upload, name='assets_upload'),
     path('assets/order/', views.assets_order, name='assets_order'),
+    path(
+        'assets/library-order/',
+        views.assets_library_order,
+        name='assets_library_order',
+    ),
     path(
         'assets/bulk/action/',
         views.assets_bulk_action,

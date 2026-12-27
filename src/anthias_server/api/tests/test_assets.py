@@ -1690,3 +1690,118 @@ def test_v2_post_with_allowed_sites(api_client: APIClient) -> None:
     )
     assert response.status_code == status.HTTP_201_CREATED
     assert response.data['allowed_sites'] == ['*.example.org']
+
+
+# ---------------------------------------------------------------------------
+# is_enabled and slots. On the web UI's Assets tab an asset is enabled
+# by holding a slot and disabled by losing its last one. Nothing about
+# is_enabled changes for an API client; these pin that.
+
+
+def _slots(asset_id: str) -> Any:
+    from anthias_server.app.models import PlaylistItem
+
+    return PlaylistItem.objects.filter(asset_id=asset_id)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('version', ['v1', 'v1_1', 'v1_2', 'v2'])
+def test_create_disabled_asset_still_lands_in_the_default_playlist(
+    api_client: APIClient, version: str
+) -> None:
+    """Every version's create gives the new asset a slot in the
+    Default playlist whether or not it is enabled, and reports
+    is_enabled as it was sent."""
+    asset = _create_asset(api_client, ASSET_CREATION_DATA, version)
+
+    assert not asset['is_enabled']
+    slot = _slots(asset['asset_id']).get()
+    assert slot.playlist.is_default
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('version', ['v1', 'v1_1', 'v1_2', 'v2'])
+def test_enabling_an_asset_the_web_ui_took_off_screen_plays_it_again(
+    api_client: APIClient, version: str
+) -> None:
+    """The web UI disables an asset by removing its last slot, which
+    the API reports as is_enabled false. A client that then sets
+    is_enabled expects the asset to play: the update gives it a slot
+    in the Default playlist again."""
+    from anthias_server.app.helpers import remove_playlist_items
+    from anthias_server.app.playlist_eval import evaluate_playlist
+
+    asset_id = _create_asset(
+        api_client, {**ASSET_CREATION_DATA, 'is_enabled': 1}, version
+    )['asset_id']
+    remove_playlist_items(list(_slots(asset_id).values_list('id', flat=True)))
+    assert not _get_asset(api_client, asset_id, version)['is_enabled']
+    assert not _slots(asset_id).exists()
+    assert evaluate_playlist()[0] == []
+
+    data = ASSET_UPDATE_DATA_V2 if version == 'v2' else ASSET_UPDATE_DATA_V1_2
+    updated = _update_asset(api_client, asset_id, data=data, version=version)
+
+    assert updated['is_enabled']
+    assert _slots(asset_id).get().playlist.is_default
+    assert [o.asset.asset_id for o in evaluate_playlist()[0]] == [asset_id]
+
+
+@pytest.mark.django_db
+def test_v2_patch_that_leaves_is_enabled_alone_gives_no_slot(
+    api_client: APIClient, v2_asset_detail_url: str
+) -> None:
+    """Only switching an asset on gives it a slot. Renaming one that
+    is in no list — whether it is disabled or still enabled — leaves
+    it in no list."""
+    from anthias_server.app.models import Asset
+
+    asset_id = v2_asset_detail_url.rstrip('/').rsplit('/', 1)[-1]
+    assert _slots(asset_id).count() == 1
+    _slots(asset_id).delete()
+
+    response = api_client.patch(
+        v2_asset_detail_url, data={'name': 'Renamed'}, format='json'
+    )
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['is_enabled'] is False
+    assert not _slots(asset_id).exists()
+
+    Asset.objects.filter(asset_id=asset_id).update(is_enabled=True)
+    response = api_client.patch(
+        v2_asset_detail_url, data={'name': 'Renamed again'}, format='json'
+    )
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['is_enabled'] is True
+    assert not _slots(asset_id).exists()
+
+
+@pytest.mark.django_db
+def test_v2_patch_is_enabled_on_an_asset_with_a_slot_adds_none(
+    api_client: APIClient, v2_asset_detail_url: str
+) -> None:
+    """An asset created disabled already holds its slot; enabling it
+    plays that slot and does not add a second."""
+    asset_id = v2_asset_detail_url.rstrip('/').rsplit('/', 1)[-1]
+    assert _slots(asset_id).count() == 1
+
+    response = api_client.patch(
+        v2_asset_detail_url, data={'is_enabled': True}, format='json'
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['is_enabled'] is True
+    assert _slots(asset_id).count() == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('version', ['v1', 'v1_1', 'v1_2', 'v2'])
+def test_library_order_is_not_part_of_any_asset_payload(
+    api_client: APIClient, version: str
+) -> None:
+    """Where an asset sits in the web UI's library is not API data."""
+    asset = _create_asset(api_client, ASSET_CREATION_DATA, version)
+
+    assert 'library_order' not in asset
+    for listed in _get_assets(api_client, version):
+        assert 'library_order' not in listed

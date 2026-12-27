@@ -688,27 +688,33 @@ _NOW_PLAYING_RETRY_S = 15
 _now_playing_muted_until = 0.0
 
 
-def _now_playing() -> tuple[Any, set[str], str]:
-    """Best-effort "what's on screen right now" for the Schedule page.
+def _now_playing() -> dict[str, Any]:
+    """Best-effort "what's on screen right now" for the Playing tab.
 
     Asks the viewer over the ``playback_state`` Redis request-reply
     wire (the ``current_asset_id`` wire plus what the Scheduler would
-    play next). Any failure — viewer down, Redis down, malformed
-    reply — degrades to "no banner" rather than an error.
+    play next). Any failure - viewer down, Redis down, malformed
+    reply - degrades to "nothing known" rather than an error.
 
-    Returns ``(asset, playlist_ids, up_next_name)``: ``playlist_ids``
-    holds every playlist whose subtree contains the asset, so the
-    Schedule table can highlight the playlist row the asset is playing
-    through; ``up_next_name`` labels the header's Next button and is
-    ``''`` when unknown.
+    Returns a dict: ``asset`` (the Asset on screen or None),
+    ``occurrence_id`` / ``next_occurrence_id`` (the slash-joined
+    PlaylistItem ids of the slot on screen and of the next one, ``''``
+    when the viewer did not say) and ``up_next_name`` (``''`` when
+    unknown).
     """
     global _now_playing_muted_until
 
-    from anthias_server.app.models import Asset, PlaylistItem
+    from anthias_server.app.models import Asset
     from anthias_server.settings import ReplyCollector, ViewerPublisher
 
+    nothing: dict[str, Any] = {
+        'asset': None,
+        'occurrence_id': '',
+        'next_occurrence_id': '',
+        'up_next_name': '',
+    }
     if time.monotonic() < _now_playing_muted_until:
-        return None, set(), ''
+        return nothing
 
     try:
         correlation_id = uuid.uuid4().hex
@@ -719,258 +725,414 @@ def _now_playing() -> tuple[Any, set[str], str]:
         reply = collector.recv_json(correlation_id, 1000)
     except Exception:
         _now_playing_muted_until = time.monotonic() + _NOW_PLAYING_RETRY_S
-        return None, set(), ''
+        return nothing
 
     if not isinstance(reply, dict):
-        return None, set(), ''
-    up_next = reply.get('next_asset_name')
-    up_next_name = up_next if isinstance(up_next, str) else ''
+        return nothing
 
-    asset_id = reply.get('current_asset_id')
-    if not isinstance(asset_id, str) or not asset_id:
-        return None, set(), up_next_name
+    def text(key: str) -> str:
+        value = reply.get(key)
+        return value if isinstance(value, str) else ''
 
-    asset = Asset.objects.filter(asset_id=asset_id).first()
-    if asset is None:
-        return None, set(), up_next_name
+    state = dict(nothing)
+    state['up_next_name'] = text('next_asset_name')
+    state['next_occurrence_id'] = text('next_occurrence_id')
+    asset_id = text('current_asset_id')
+    if not asset_id:
+        return state
+    state['asset'] = Asset.objects.filter(asset_id=asset_id).first()
+    if state['asset'] is not None:
+        state['occurrence_id'] = text('current_occurrence_id')
+    return state
 
-    playlist_ids: set[str] = set()
-    frontier = set(
-        PlaylistItem.objects.filter(asset_id=asset_id).values_list(
-            'playlist_id', flat=True
+
+def _occurrence_items(occurrence_id: str) -> list[int]:
+    """``"12/7/3"`` -> ``[12, 7, 3]``; anything malformed -> ``[]``."""
+    try:
+        return [int(part) for part in occurrence_id.split('/') if part]
+    except ValueError:
+        return []
+
+
+class _Forest:
+    """Every playlist and item, read once, for one page render.
+
+    Two queries (all playlists, all items with their assets), then
+    pure Python: both tabs draw the same tree, and neither may run a
+    query per row.
+    """
+
+    def __init__(self) -> None:
+        from anthias_server.app.models import (
+            MAX_PLAYLIST_DEPTH,
+            Playlist,
+            PlaylistItem,
+            get_default_playlist,
         )
-    )
-    while frontier:
-        playlist_ids |= frontier
-        frontier = (
-            set(
-                PlaylistItem.objects.filter(
-                    child_playlist_id__in=frontier
-                ).values_list('playlist_id', flat=True)
-            )
-            - playlist_ids
-        )
-    return asset, playlist_ids, up_next_name
+
+        self.max_depth = MAX_PLAYLIST_DEPTH
+        self.default = get_default_playlist()
+        self.playlists: dict[str, Any] = {
+            p.playlist_id: p for p in Playlist.objects.all()
+        }
+        self.items: dict[str, list[Any]] = {}
+        for item in PlaylistItem.objects.select_related('asset').order_by(
+            'position', 'id'
+        ):
+            self.items.setdefault(item.playlist_id, []).append(item)
+
+    def node(
+        self, playlist: Any, depth: int = 0, seen: frozenset[str] = frozenset()
+    ) -> dict[str, Any]:
+        """``playlist`` and everything in it, as nested dicts.
+
+        ``entries`` holds one dict per slot: ``{'item', 'asset',
+        'child'}`` with exactly one of ``asset`` / ``child`` set
+        (``child`` is another node). ``total_seconds`` is the runtime
+        of one pass, loops and sub-playlists included. A cycle or an
+        over-deep chain in a hand-edited database is cut off here, the
+        same way the evaluator cuts it.
+        """
+        entries: list[dict[str, Any]] = []
+        total_seconds = 0
+        asset_count = 0
+        seen = seen | {playlist.playlist_id}
+        for item in self.items.get(playlist.playlist_id, []):
+            if item.asset is not None:
+                entries.append(
+                    {'item': item, 'asset': item.asset, 'child': None}
+                )
+                # A slot whose asset is off is listed but skipped, so
+                # it adds nothing to the runtime.
+                if item.asset.is_enabled:
+                    total_seconds += (
+                        item.effective_duration() * item.effective_loops()
+                    )
+                asset_count += 1
+            elif (
+                item.child_playlist_id in self.playlists
+                and item.child_playlist_id not in seen
+                and depth + 1 < self.max_depth
+            ):
+                child = self.node(
+                    self.playlists[item.child_playlist_id], depth + 1, seen
+                )
+                entries.append({'item': item, 'asset': None, 'child': child})
+                if child['playlist'].is_enabled:
+                    total_seconds += child['total_seconds']
+                asset_count += child['asset_count']
+        return {
+            'playlist': playlist,
+            'entries': entries,
+            'depth': depth,
+            'total_seconds': total_seconds,
+            'asset_count': asset_count,
+        }
 
 
 def assets() -> dict[str, Any]:
-    """Active + inactive Schedule rows (assets AND playlists) for /.
+    """The Assets tab: Enabled, Playlists and All assets.
 
-    Partition matches what the operator can change directly from the
-    home page: `is_enabled` (the Activity toggle in the row) AND
-    NOT `is_processing` (transient upload-in-progress state). The
-    stricter `Asset.is_active()` predicate also factors in the date
-    range and the day-of-week / time-of-day window — that's what
-    the scheduler/viewer use to decide what to play right now, but
-    using it here would yank a row out of the Active section just
-    because today's weekday isn't in the asset's play_days, and the
-    operator would have no way to flip it back without editing the
-    schedule. React's UI used the same operator-facing split.
+    - ``enabled_entries``: the Default playlist's slots, in play
+      order. An asset slot, or a top-level playlist that is switched
+      on (a reference row: its content is edited under Playlists).
+    - ``playlist_cards``: every top-level playlist, in or out of
+      Enabled, by name, each with its whole content.
+    - ``library``: every asset once, in library order, with where it
+      is used.
 
-    The Schedule list *is* the Default playlist, so its child
-    playlists appear as rows too, interleaved with assets in item
-    order — reorderable, toggleable and deletable like any other row.
-    Row ordering follows the Default playlist's item positions
-    (mirrored from play_order for assets); an asset that has been
-    removed from the Default playlist but still exists (it plays via
-    some named playlist) sorts after the scheduled rows.
+    A top-level playlist is a child of the Default playlist; it is "in
+    Enabled" when ``is_enabled`` is set. That keeps the evaluator and
+    the v2 API exactly as they were: a parked playlist is simply a
+    disabled one.
     """
-    from anthias_server.app.models import (
-        MAX_PLAYLIST_DEPTH,
-        Asset,
-        Playlist,
-        PlaylistItem,
-        get_default_playlist,
-    )
-
-    default = get_default_playlist()
-    all_playlists = {p.playlist_id: p for p in Playlist.objects.all()}
-    items_by_playlist: dict[str, list[PlaylistItem]] = {}
-    for item in PlaylistItem.objects.select_related('asset').order_by(
-        'position', 'id'
-    ):
-        items_by_playlist.setdefault(item.playlist_id, []).append(item)
-
-    # Every asset rendered as a nested row under some playlist, and
-    # each playlist's full subtree (the tick-a-playlist-ticks-its-
-    # contents map the bulk selection uses).
-    nested_asset_ids: set[str] = set()
-    scope_tree: dict[str, dict[str, list[str]]] = {}
-
-    def descend(
-        playlist: Any, depth: int, path: list[str], live: bool
-    ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-        """Flatten ``playlist``'s content into indented child rows.
-
-        Returns ``(rows, asset_ids, playlist_ids)`` for the whole
-        subtree. ``path`` is the chain of playlist ids a row sits
-        under (the row shows only while all of them are expanded);
-        ``live`` is False once any playlist on that chain is disabled,
-        which dims the rows beneath it.
-        """
-        rows: list[dict[str, Any]] = []
-        asset_ids: list[str] = []
-        playlist_ids: list[str] = []
-        here = [*path, playlist.playlist_id]
-        live = live and playlist.is_enabled
-        for item in items_by_playlist.get(playlist.playlist_id, []):
-            if item.asset is not None:
-                rows.append(
-                    {
-                        'kind': 'asset',
-                        'asset': item.asset,
-                        'item': item,
-                        'depth': depth,
-                        'ancestors': here,
-                        'dimmed': not live,
-                    }
-                )
-                asset_ids.append(item.asset.asset_id)
-            elif (
-                item.child_playlist_id in all_playlists
-                and item.child_playlist_id not in here
-                and depth < MAX_PLAYLIST_DEPTH
-            ):
-                child = all_playlists[item.child_playlist_id]
-                sub_rows, sub_assets, sub_playlists = descend(
-                    child, depth + 1, here, live
-                )
-                rows.append(
-                    {
-                        'kind': 'playlist',
-                        'playlist': child,
-                        'item_count': len(
-                            items_by_playlist.get(child.playlist_id, [])
-                        ),
-                        'depth': depth,
-                        'ancestors': here,
-                        'dimmed': not live,
-                    }
-                )
-                rows.extend(sub_rows)
-                asset_ids.extend(sub_assets)
-                playlist_ids.append(child.playlist_id)
-                playlist_ids.extend(sub_playlists)
-        nested_asset_ids.update(asset_ids)
-        scope_tree[playlist.playlist_id] = {
-            'assets': list(dict.fromkeys(asset_ids)),
-            'playlists': playlist_ids,
-        }
-        return rows, asset_ids, playlist_ids
-
-    asset_position: dict[str, int] = {}
-    playlist_rows: list[dict[str, Any]] = []
-    for item in items_by_playlist.get(default.playlist_id, []):
-        if item.asset_id is not None:
-            asset_position.setdefault(str(item.asset_id), item.position)
-        elif item.child_playlist_id in all_playlists:
-            child = all_playlists[item.child_playlist_id]
-            children, _assets, _playlists = descend(child, 1, [], True)
-            playlist_rows.append(
-                {
-                    'kind': 'playlist',
-                    'playlist': child,
-                    'item_count': len(
-                        items_by_playlist.get(child.playlist_id, [])
-                    ),
-                    # Flat, already-indented descendant rows; the
-                    # template prints them straight after this row.
-                    'children': children,
-                    'sort': (0, item.position),
-                }
-            )
-
-    # Assets outside the Default playlist sort after every scheduled
-    # row, in play_order.
-    unscheduled = 1_000_000_000
-
-    def asset_row(asset: Asset) -> dict[str, Any]:
-        position = asset_position.get(asset.asset_id)
-        return {
-            'kind': 'asset',
-            'asset': asset,
-            'sort': (
-                (0, position)
-                if position is not None
-                else (1, unscheduled + asset.play_order)
-            ),
-        }
-
-    def is_top_level(asset: Asset) -> bool:
-        # An asset that lives only inside a playlist shows under that
-        # playlist's row, not a second time as a loose row at the
-        # bottom of the table.
-        return (
-            asset.asset_id in asset_position
-            or asset.asset_id not in nested_asset_ids
-        )
-
-    active: list[Asset] = []
-    inactive: list[Asset] = []
-    for asset in Asset.objects.all():
-        if asset.is_enabled and not asset.is_processing:
-            active.append(asset)
-        else:
-            inactive.append(asset)
-
-    active_rows = [asset_row(a) for a in active if is_top_level(a)] + [
-        row for row in playlist_rows if row['playlist'].is_enabled
-    ]
-    inactive_rows = [asset_row(a) for a in inactive if is_top_level(a)] + [
-        row for row in playlist_rows if not row['playlist'].is_enabled
-    ]
-    active_rows.sort(key=lambda row: row['sort'])
-    inactive_rows.sort(key=lambda row: row['sort'])
-
-    # Section select-all is by state, like the asset lists below: every
-    # disabled playlist on the page belongs to "Inactive" wherever it
-    # is nested, so "select all inactive, Enable" switches on
-    # everything that is currently off.
-    playlist_scope = {
-        'active': [pid for pid in scope_tree if all_playlists[pid].is_enabled],
-        'inactive': [
-            pid for pid in scope_tree if not all_playlists[pid].is_enabled
-        ],
-        'tree': scope_tree,
-    }
-
     from anthias_server.app.models import (
         IDLE_TIMEOUT_S_DEFAULT,
         IDLE_TIMEOUT_S_MAX,
         IDLE_TIMEOUT_S_MIN,
         LOOPS_MAX,
         REFRESH_INTERVAL_S_MAX,
+        Asset,
+        append_playlist_to_default,
     )
 
-    now_playing, now_playing_playlist_ids, up_next_name = _now_playing()
+    forest = _Forest()
+    default = forest.default
+
+    # A playlist with no parent plays (it is a root for the evaluator)
+    # but has no row anywhere on this page. Give it one. Creation and
+    # un-nesting already do; this covers a restored or hand-edited
+    # database.
+    parented = {
+        item.child_playlist_id
+        for items in forest.items.values()
+        for item in items
+        if item.child_playlist_id is not None
+    }
+    strays = [
+        playlist
+        for playlist in forest.playlists.values()
+        if not playlist.is_default and playlist.playlist_id not in parented
+    ]
+    if strays:
+        for playlist in strays:
+            append_playlist_to_default(playlist)
+        forest = _Forest()
+        default = forest.default
+
+    enabled_entries: list[dict[str, Any]] = []
+    cards: list[dict[str, Any]] = []
+    enabled_seconds = 0
+    for entry in forest.node(default)['entries']:
+        child = entry['child']
+        if child is None:
+            enabled_entries.append(entry)
+            if entry['asset'].is_enabled:
+                enabled_seconds += (
+                    entry['item'].effective_duration()
+                    * entry['item'].effective_loops()
+                )
+            continue
+        child['item'] = entry['item']
+        cards.append(child)
+        if child['playlist'].is_enabled:
+            enabled_entries.append(entry)
+            enabled_seconds += child['total_seconds']
+    cards.sort(
+        key=lambda node: (
+            (node['playlist'].name or '').lower(),
+            node['playlist'].playlist_id,
+        )
+    )
+
+    # Where each asset is used: "Enabled" first, then playlists by name.
+    uses: dict[str, dict[str, int]] = {}
+    for playlist_id, items in forest.items.items():
+        for item in items:
+            if item.asset_id is not None:
+                counts = uses.setdefault(str(item.asset_id), {})
+                counts[playlist_id] = counts.get(playlist_id, 0) + 1
+
+    # Playlists that play: Enabled itself, and every playlist reached
+    # from it through playlists that are all switched on. A slot in
+    # any other playlist is kept but not on screen.
+    playing: set[str] = set()
+
+    def reach(playlist_id: str) -> None:
+        if playlist_id in playing:
+            return
+        playing.add(playlist_id)
+        for item in forest.items.get(playlist_id, []):
+            child = forest.playlists.get(item.child_playlist_id or '')
+            if child is not None and child.is_enabled:
+                reach(child.playlist_id)
+
+    reach(default.playlist_id)
+
+    def use_rows(asset_id: str) -> list[dict[str, Any]]:
+        rows = []
+        for playlist_id, count in uses.get(asset_id, {}).items():
+            playlist = forest.playlists.get(playlist_id)
+            if playlist is None:
+                continue
+            rows.append(
+                {
+                    'label': 'Enabled'
+                    if playlist.is_default
+                    else playlist.name,
+                    'count': count,
+                    'is_enabled_list': playlist.is_default,
+                    'plays': playlist_id in playing,
+                }
+            )
+        rows.sort(
+            key=lambda row: (not row['is_enabled_list'], row['label'].lower())
+        )
+        return rows
+
+    library = []
+    for asset in Asset.objects.order_by('library_order', 'name', 'asset_id'):
+        rows = use_rows(asset.asset_id)
+        library.append(
+            {
+                'asset': asset,
+                'uses': rows,
+                'use_summary': ', '.join(
+                    row['label']
+                    + (f' ×{row["count"]}' if row['count'] > 1 else '')
+                    for row in rows
+                ),
+            }
+        )
+
+    def options(node: dict[str, Any], depth: int) -> list[dict[str, Any]]:
+        rows = [
+            {
+                'playlist_id': node['playlist'].playlist_id,
+                'label': node['playlist'].name,
+                'depth': depth,
+            }
+        ]
+        for entry in node['entries']:
+            if entry['child'] is not None:
+                rows.extend(options(entry['child'], depth + 1))
+        return rows
 
     return {
-        'active_rows': active_rows,
-        'inactive_rows': inactive_rows,
-        # The on-screen asset (viewer request-reply; None when the
-        # viewer is idle/unreachable) drives the Now-playing banner and
-        # the gray row highlight in the Schedule table.
-        'now_playing': now_playing,
-        'now_playing_playlist_ids': now_playing_playlist_ids,
-        # What the viewer will play after a Next press — labels the
-        # header's Next button ("Next: <name>"); '' hides the legend.
-        'up_next_name': up_next_name,
-        # Every asset by state (nested ones included) backs the asset
-        # half of the bulk selection (syncVisibleIds); playlist_scope
-        # is the playlist half (syncPlaylistScope).
-        'active_assets': active,
-        'inactive_assets': inactive,
-        'playlist_scope': playlist_scope,
+        'default_playlist': default,
+        'enabled_entries': enabled_entries,
+        'enabled_seconds': enabled_seconds,
+        'playlist_cards': cards,
+        'library': library,
+        # Every list a slot can go to, for the bulk bar: Enabled first,
+        # then the playlists in tree order.
+        'playlist_options': [
+            {
+                'playlist_id': default.playlist_id,
+                'label': 'Enabled',
+                'depth': 0,
+            }
+        ]
+        + [row for card in cards for row in options(card, 0)],
+        # ISO weekday numbering (1=Mon..7=Sun), matching
+        # Asset/Playlist.play_days semantics.
+        'week_days': [
+            (1, 'Mon'),
+            (2, 'Tue'),
+            (3, 'Wed'),
+            (4, 'Thu'),
+            (5, 'Fri'),
+            (6, 'Sat'),
+            (7, 'Sun'),
+        ],
         # Render the auto-refresh input's ``max`` attribute from the
         # same constant the v2 serializer / form handler use, so the
         # client-side and server-side caps can't drift.
         'refresh_interval_s_max': REFRESH_INTERVAL_S_MAX,
         # Same single-source-of-truth posture for the Loops inputs in
-        # the edit + bulk-edit modals.
+        # the rows and in the edit + bulk-edit modals.
         'loops_max': LOOPS_MAX,
         'idle_timeout_s_min': IDLE_TIMEOUT_S_MIN,
         'idle_timeout_s_max': IDLE_TIMEOUT_S_MAX,
         'idle_timeout_s_default': IDLE_TIMEOUT_S_DEFAULT,
+    }
+
+
+def playing() -> dict[str, Any]:
+    """The Playing tab: what is on screen and the sequence it is in.
+
+    ``sequence`` is the Enabled list as read-only rows. A playlist row
+    carries its content as ``children`` (same shape, any depth) for
+    the chevron to open. ``is_playing`` marks the slot on screen and
+    every playlist row above it; ``is_next`` marks the slot the viewer
+    says comes next. Rows that are listed but will not play right now
+    carry a short ``note`` and are dimmed.
+    """
+    forest = _Forest()
+    state = _now_playing()
+    now_asset = state['asset']
+    playing_path = _occurrence_items(state['occurrence_id'])
+    next_path = _occurrence_items(state['next_occurrence_id'])
+
+    def rows_of(node: dict[str, Any], live: bool) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for entry in node['entries']:
+            item = entry['item']
+            if entry['asset'] is not None:
+                asset = entry['asset']
+                note = ''
+                if asset.is_processing:
+                    note = 'Processing'
+                elif not asset.is_enabled:
+                    note = 'Off'
+                elif not asset.is_active():
+                    note = 'Outside its hours'
+                rows.append(
+                    {
+                        'kind': 'asset',
+                        'item': item,
+                        'asset': asset,
+                        'seconds': (
+                            item.effective_duration() * item.effective_loops()
+                        ),
+                        'loops': item.effective_loops(),
+                        'note': note,
+                        'dimmed': bool(note) or not live,
+                        'children': [],
+                    }
+                )
+                continue
+            child = entry['child']
+            playlist = child['playlist']
+            note = ''
+            if not playlist.is_enabled:
+                note = 'Off'
+            elif not playlist.admits():
+                note = 'Outside its hours'
+            child_live = live and not note
+            rows.append(
+                {
+                    'kind': 'playlist',
+                    'item': item,
+                    'playlist': playlist,
+                    'seconds': child['total_seconds'],
+                    'count': len(child['entries']),
+                    'note': note,
+                    'dimmed': not child_live,
+                    'children': rows_of(child, child_live),
+                }
+            )
+        return rows
+
+    top = forest.node(forest.default)
+    # A top-level playlist that is switched off is not in Enabled at
+    # all, so it is not part of the sequence.
+    top['entries'] = [
+        entry
+        for entry in top['entries']
+        if entry['child'] is None or entry['child']['playlist'].is_enabled
+    ]
+    sequence = rows_of(top, True)
+
+    def mark(rows: list[dict[str, Any]], path: list[int], key: str) -> bool:
+        """Flag the rows along ``path`` (item ids, root first)."""
+        if not path:
+            return False
+        for row in rows:
+            if row['item'].id != path[0]:
+                continue
+            if len(path) == 1 or mark(row['children'], path[1:], key):
+                row[key] = True
+                return True
+        return False
+
+    def mark_first(rows: list[dict[str, Any]], asset_id: str) -> bool:
+        """No slot known (an older viewer, or an asset the operator
+        jumped to): flag the first slot of the asset that can play."""
+        for row in rows:
+            if row['kind'] == 'asset':
+                if row['asset'].asset_id == asset_id and not row['dimmed']:
+                    row['is_playing'] = True
+                    return True
+            elif mark_first(row['children'], asset_id):
+                row['is_playing'] = True
+                return True
+        return False
+
+    if now_asset is not None and not mark(
+        sequence, playing_path, 'is_playing'
+    ):
+        mark_first(sequence, now_asset.asset_id)
+    mark(sequence, next_path, 'is_next')
+
+    return {
+        'now_playing': now_asset,
+        'up_next_name': state['up_next_name'],
+        'sequence': sequence,
+        'sequence_seconds': sum(
+            row['seconds'] for row in sequence if not row['dimmed']
+        ),
+        'shuffle': bool(settings['shuffle_playlist']),
     }
 
 
@@ -992,148 +1154,3 @@ def integrations() -> dict[str, Any]:
             }
         )
     return data
-
-
-def _nested_outside_default(
-    items_by_playlist: dict[str, list[Any]],
-    all_playlists: dict[str, Any],
-) -> set[str]:
-    """Ids of playlists nested under a NON-default parent — the only
-    ones the nest picker must exclude (a Default slot is just a
-    top-level Schedule row, and nesting moves it)."""
-    return {
-        item.child_playlist_id
-        for playlist_id, items in items_by_playlist.items()
-        for item in items
-        if item.child_playlist_id is not None
-        and not all_playlists[playlist_id].is_default
-    }
-
-
-def playlists() -> dict[str, Any]:
-    """Playlist tree + pickers for /playlists/.
-
-    Mirrors ``playlist_eval.expand_occurrences``'s two-query walk (all
-    playlists, all items) but keeps the tree shape instead of
-    flattening: the page renders containers, not the play sequence.
-    Depth guard matches MAX_PLAYLIST_DEPTH so a hand-edited DB renders
-    a truncated tree instead of recursing without bound.
-    """
-    from anthias_server.app.models import (
-        LOOPS_MAX,
-        MAX_PLAYLIST_DEPTH,
-        Asset,
-        Playlist,
-        PlaylistItem,
-    )
-
-    all_playlists = {p.playlist_id: p for p in Playlist.objects.all()}
-    items_by_playlist: dict[str, list[PlaylistItem]] = {}
-    for item in PlaylistItem.objects.select_related('asset').order_by(
-        'position', 'id'
-    ):
-        items_by_playlist.setdefault(item.playlist_id, []).append(item)
-
-    child_ids = {
-        item.child_playlist_id
-        for items in items_by_playlist.values()
-        for item in items
-        if item.child_playlist_id is not None
-    }
-    roots = sorted(
-        (p for p in all_playlists.values() if p.playlist_id not in child_ids),
-        # Default first, then operator order.
-        key=lambda p: (not p.is_default, p.position, p.playlist_id),
-    )
-
-    def build_node(playlist: Any, depth: int) -> dict[str, Any]:
-        entries: list[dict[str, Any]] = []
-        total_seconds = 0
-        asset_count = 0
-        for item in items_by_playlist.get(playlist.playlist_id, []):
-            if item.asset is not None:
-                entries.append(
-                    {'item': item, 'asset': item.asset, 'child': None}
-                )
-                total_seconds += item.asset.duration or 0
-                asset_count += 1
-            elif (
-                item.child_playlist_id in all_playlists
-                and depth + 1 < MAX_PLAYLIST_DEPTH
-            ):
-                child = build_node(
-                    all_playlists[item.child_playlist_id],
-                    depth + 1,
-                )
-                entries.append({'item': item, 'asset': None, 'child': child})
-                total_seconds += child['total_seconds']
-                asset_count += child['asset_count']
-        return {
-            'playlist': playlist,
-            'entries': entries,
-            'depth': depth,
-            'can_nest': depth + 1 < MAX_PLAYLIST_DEPTH,
-            # Rolled-up runtime (sum of asset durations, nested
-            # playlists included) — the number an operator plans a
-            # rotation around, shown in the card header.
-            'total_seconds': total_seconds,
-            'asset_count': asset_count,
-        }
-
-    tree = [build_node(p, 0) for p in roots]
-
-    def options(node: dict[str, Any]) -> list[dict[str, Any]]:
-        playlist = node['playlist']
-        rows = [
-            {
-                'playlist_id': playlist.playlist_id,
-                'label': 'Home' if playlist.is_default else playlist.name,
-                'depth': node['depth'],
-            }
-        ]
-        for entry in node['entries']:
-            if entry['child'] is not None:
-                rows.extend(options(entry['child']))
-        return rows
-
-    return {
-        'playlist_tree': tree,
-        # Every playlist in tree order, for the bulk bar's "move to"
-        # list. The root is shown as Home whatever its stored name.
-        'playlist_options': [row for node in tree for row in options(node)],
-        # The inline loops editor's max attribute — same constant the
-        # serializer and clamp helpers use.
-        'loops_max': LOOPS_MAX,
-        # Pickers: any asset can be added anywhere (occurrences are
-        # M:N). Nestable playlists are the top-level Schedule rows —
-        # Default's children (nesting MOVES them out of the Schedule
-        # list) plus any stray parentless playlist. One nested under a
-        # non-default parent must be removed there first; the server
-        # re-validates ancestry on submit either way.
-        'all_assets': sorted(
-            Asset.objects.all(), key=lambda a: (a.name or '').lower()
-        ),
-        'nestable_playlists': sorted(
-            (
-                p
-                for p in all_playlists.values()
-                if not p.is_default
-                and p.playlist_id
-                not in _nested_outside_default(
-                    items_by_playlist, all_playlists
-                )
-            ),
-            key=lambda p: (p.name or '').lower(),
-        ),
-        # ISO weekday numbering (1=Mon..7=Sun), matching
-        # Asset/Playlist.play_days semantics.
-        'week_days': [
-            (1, 'Mon'),
-            (2, 'Tue'),
-            (3, 'Wed'),
-            (4, 'Thu'),
-            (5, 'Fri'),
-            (6, 'Sat'),
-            (7, 'Sun'),
-        ],
-    }

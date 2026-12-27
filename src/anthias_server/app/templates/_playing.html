@@ -1,0 +1,91 @@
+{% load asset_filters %}
+{% comment %} The Playing tab's body. The wrapper carries id="playing"
+   and the hx-get / hx-trigger pair for the 5 s poll; the Previous and
+   Next arrows swap it too (hx-swap="outerHTML"), so polling survives
+   every swap. Nothing here edits anything: changes are made on the
+   Assets tab. playing.ts keeps the playlists the operator opened open
+   across swaps.
+{% endcomment %}
+<div
+  id="playing"
+  hx-get="{% url 'anthias_app:playing_partial' %}"
+  hx-trigger="every 5s, refresh-assets from:body"
+  hx-swap="outerHTML"
+  class="flex flex-col gap-4"
+>
+  <section class="surface surface--active now-playing-card now-playing-card--hero" aria-label="Now playing">
+    <form method="post" action="{% url 'anthias_app:assets_control' command='previous' %}"
+          hx-post="{% url 'anthias_app:assets_control' command='previous' %}"
+          hx-target="#playing" hx-swap="outerHTML" class="m-0">
+      {% csrf_token %}
+      <button type="submit" class="now-playing-card__skip" title="Play the previous item" aria-label="Play the previous item">
+        <i class="ti ti-player-skip-back" aria-hidden="true"></i>
+      </button>
+    </form>
+
+    {% if now_playing %}
+    {% comment %} hx-preserve with an id keyed on the asset: htmx
+       keeps the same node across polls, so the picture is not
+       refetched every 5 s; when the asset changes so does the id, and
+       a fresh element replaces it. {% endcomment %}
+    <span class="now-playing-card__thumb" id="now-playing-thumb-{{ now_playing.asset_id }}-{{ now_playing.metadata.thumb_at|default:'0' }}" hx-preserve>
+      <i class="ti {% if now_playing.mimetype == 'image' %}ti-photo{% elif now_playing.mimetype == 'video' %}ti-video{% elif now_playing.mimetype == 'streaming' %}ti-broadcast{% else %}ti-world{% endif %}" aria-hidden="true"></i>
+      {% if now_playing.metadata.thumb_at %}
+      <img src="{% url 'anthias_app:assets_thumbnail' asset_id=now_playing.asset_id %}?v={{ now_playing.metadata.thumb_at }}" alt="" onerror="this.remove()">
+      {% elif now_playing.mimetype == 'image' %}
+      <img src="{% url 'anthias_app:assets_preview' asset_id=now_playing.asset_id %}" alt="" onerror="this.remove()">
+      {% endif %}
+    </span>
+    <span class="now-playing-card__meta">
+      <span class="now-playing-card__label"><span class="now-playing-card__dot" aria-hidden="true"></span>Now playing</span>
+      <span class="now-playing-card__name" title="{{ now_playing.name|default:now_playing.uri }}">{{ now_playing.name|default:now_playing.uri }}</span>
+      {% include "_up_next_legend.html" %}
+    </span>
+    {% else %}
+    <span class="now-playing-card__thumb"><i class="ti ti-player-pause" aria-hidden="true"></i></span>
+    <span class="now-playing-card__meta">
+      <span class="now-playing-card__label now-playing-card__label--idle">Nothing is playing</span>
+      <span class="now-playing-card__name now-playing-card__name--idle">
+        {% if sequence %}The screen is between items, or the player is starting up.{% else %}Nothing is enabled yet.{% endif %}
+      </span>
+      {% include "_up_next_legend.html" %}
+    </span>
+    {% endif %}
+
+    <form method="post" action="{% url 'anthias_app:assets_control' command='next' %}"
+          hx-post="{% url 'anthias_app:assets_control' command='next' %}"
+          hx-target="#playing" hx-swap="outerHTML" class="m-0">
+      {% csrf_token %}
+      <button type="submit" class="now-playing-card__skip" title="Play the next item" aria-label="Play the next item">
+        <i class="ti ti-player-skip-forward" aria-hidden="true"></i>
+      </button>
+    </form>
+  </section>
+
+  <section class="surface" aria-labelledby="sequence-title">
+    <header class="surface__header">
+      <div class="surface__header-left">
+        <h2 id="sequence-title"><i class="ti ti-list-numbers mr-2" aria-hidden="true"></i>Sequence</h2>
+        {% if shuffle %}
+        <span class="schedule-chip" title="Shuffle is on in Settings, so items play in a random order, not this one"><i class="ti ti-arrows-shuffle" aria-hidden="true"></i> Shuffled</span>
+        {% endif %}
+      </div>
+      <span class="surface__count">{{ sequence|length }} item{{ sequence|length|pluralize }}{% if sequence_seconds %} · {{ sequence_seconds|humanize_duration }}{% endif %}</span>
+    </header>
+
+    {% if sequence %}
+    <ol class="playing-list">
+      {% for entry in sequence %}
+      {% include "_playing_row.html" with row=entry %}
+      {% endfor %}
+    </ol>
+    {% else %}
+    <div class="empty-state">
+      <div class="empty-state__icon"><i class="ti ti-player-play" aria-hidden="true"></i></div>
+      <p class="empty-state__title">Nothing is enabled</p>
+      <p class="empty-state__description">Add assets and put them in Enabled to play them on this screen.</p>
+      <a class="empty-state__action" href="{% url 'anthias_app:assets' %}"><i class="ti ti-arrow-right mr-1" aria-hidden="true"></i>Go to Assets</a>
+    </div>
+    {% endif %}
+  </section>
+</div>

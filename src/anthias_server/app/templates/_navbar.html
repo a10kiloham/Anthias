@@ -30,19 +30,20 @@
             {% if active_nav == 'home' %}aria-current="page"{% endif %}
             @click="open = false"
           >
-            <i class="ti ti-playlist"></i>
-            <span>Schedule</span>
+            <i class="ti ti-player-play"></i>
+            <span>Playing</span>
           </a>
         </li>
 
         <li class="app-tab-item">
           <a
-            href="{% url 'anthias_app:playlists' %}"
-            class="app-tab-link {% if active_nav == 'playlists' %}active{% endif %}"
+            href="{% url 'anthias_app:assets' %}"
+            class="app-tab-link {% if active_nav == 'assets' %}active{% endif %}"
+            {% if active_nav == 'assets' %}aria-current="page"{% endif %}
             @click="open = false"
           >
-            <i class="ti ti-list-details"></i>
-            <span>Playlists</span>
+            <i class="ti ti-photo-video"></i>
+            <span>Assets</span>
           </a>
         </li>
 

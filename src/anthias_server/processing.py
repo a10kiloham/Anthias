@@ -532,10 +532,10 @@ def _set_processing_error(
     # so without flipping is_enabled here, a failed conversion would
     # still get queued for playback even though the file at
     # ``Asset.uri`` is the unconverted (and likely unplayable)
-    # original. The operator can re-enable from the dashboard once
-    # they've fixed or replaced the upload; the new "Failed" pill
-    # in _asset_row.html replaces the active toggle anyway, so the
-    # operator notices before they re-enable.
+    # original. The row shows a "Failed" pill (_slot_status.html) in
+    # place of anything that would switch it on, and the Assets page
+    # refuses to give a failed asset a new slot, so it stays off
+    # until the operator has fixed or replaced the upload.
     Asset.objects.filter(asset_id=asset_id).update(
         is_processing=False,
         is_enabled=False,

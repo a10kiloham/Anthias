@@ -1,7 +1,7 @@
 {% extends "_layout.html" %}
 {% load static %}
 
-{% block title %}{% if player_name %}{{ player_name }} · {% endif %}Live Overview and Asset Management{% endblock %}
+{% block title %}{% if player_name %}{{ player_name }} · {% endif %}Assets{% endblock %}
 
 {% block extra_head %}
 <script src="{% static 'dist/js/home.js' %}" defer></script>
@@ -15,38 +15,19 @@
    tab to the dropped file and the page is gone. See the
    "Page-wide drag and drop" block in home.ts.
 {% endcomment %}
-<div class="app-container" :class="{ 'has-bulk-selection': selectionCount() }" x-data="homeApp()" @asset-saved.window="closeModal()" @bulk-done.window="onBulkDone($event)"
+<div class="app-container" :class="{ 'has-bulk-selection': selectionCount() }" x-data="homeApp()" @asset-saved.window="closeModal()" @bulk-done.window="onBulkDone($event)" @board-selection.window="onBoardSelection($event)"
   @dragenter.window="onPageDragEnter($event)"
   @dragover.window="onPageDragOver($event)"
   @dragleave.window="onPageDragLeave($event)"
   @drop.window="onPageDrop($event)">
   <div class="page-header-bar">
     <div class="page-header-bar__title">
-      <h1 class="page-header">Live Overview and Asset Management</h1>
+      <h1 class="page-header">Assets</h1>
       <p class="page-header-bar__lede">
-        {% if player_name %}<strong>{{ player_name }}</strong> · {% endif %}Manage what plays on this screen.
+        {% if player_name %}<strong>{{ player_name }}</strong> · {% endif %}Drag an asset into <strong>Enabled</strong> to play it. The <i class="ti ti-x" aria-hidden="true"></i> on a row takes it back out.
       </p>
     </div>
     <div class="page-header-bar__actions">
-      {% comment %} hx-post: skipping repaints the banner (and the
-         Next legend it carries) in place instead of reloading the
-         page. {% endcomment %}
-      <form method="post" action="{% url 'anthias_app:assets_control' command='previous' %}"
-            hx-post="{% url 'anthias_app:assets_control' command='previous' %}"
-            hx-target="#asset-table" hx-swap="outerHTML" class="inline m-0">
-        {% csrf_token %}
-        <button type="submit" class="app-btn app-btn-light app-btn-pill" title="Skip to previous asset">
-          <i class="ti ti-player-skip-back"></i><span class="hidden md:inline">Previous</span>
-        </button>
-      </form>
-      <form method="post" action="{% url 'anthias_app:assets_control' command='next' %}"
-            hx-post="{% url 'anthias_app:assets_control' command='next' %}"
-            hx-target="#asset-table" hx-swap="outerHTML" class="inline m-0">
-        {% csrf_token %}
-        <button type="submit" class="app-btn app-btn-light app-btn-pill" title="Skip to next asset">
-          <i class="ti ti-player-skip-forward"></i><span class="hidden md:inline">Next</span>
-        </button>
-      </form>
       <button type="button" id="add-asset-button" class="app-btn app-btn-primary app-btn-pill" @click="openAdd()">
         <i class="ti ti-plus"></i><span>Add Asset</span>
       </button>
@@ -57,10 +38,10 @@
 
   {% include "_asset_table.html" %}
 
-  {% comment %} Outside #asset-table on purpose: every reorder swaps the
-     table, and a live region that is replaced along with it never
-     announces. Read by the keyboard reorder in home.ts. {% endcomment %}
-  <p id="reorder-help" class="sr-only">Press the up or down arrow key to move this asset in the playlist, or activate for a menu of moves.</p>
+  {% comment %} Outside #asset-table on purpose: every move swaps the
+     tables, and a live region that is replaced along with them never
+     announces. Written by the drag and the keyboard reorder in
+     board.ts. {% endcomment %}
   <output id="reorder-status" class="sr-only"></output>
 
   {% comment %} _asset_modal stays the first .modal-card in the DOM —
@@ -95,13 +76,21 @@
       <div class="modal-card__body">
         <p class="m-0">
           You're about to delete
-          <strong x-text="pendingDeleteName || 'this asset'"></strong>.
-          This action cannot be undone.
+          <strong x-text="pendingDeleteName || 'this asset'"></strong>
+          and its file. This cannot be undone.
+        </p>
+        {% comment %} Said only when it matters: the asset is still in
+           Enabled or in a playlist, and deleting it removes it from
+           all of them. {% endcomment %}
+        <p class="modal-alert modal-alert--warn" x-show="pendingDeleteUses" x-cloak>
+          <i class="ti ti-alert-triangle" aria-hidden="true"></i>
+          <span>It is still used in <strong x-text="pendingDeleteUses"></strong>. Deleting it takes it out of there too.</span>
         </p>
       </div>
       <div class="modal-card__footer">
         <button type="button" class="app-btn app-btn-link" @click="closeDelete()">Cancel</button>
-        <form method="post" :action="`/assets/${pendingDeleteId}/delete/`" class="inline m-0">
+        <form method="post" :action="`/assets/${pendingDeleteId}/delete/`" class="inline m-0"
+              @submit.prevent="confirmDelete()">
           {% csrf_token %}
           <button type="submit" class="app-btn app-btn-danger confirm-delete">
             <i class="ti ti-trash"></i><span>Delete</span>
@@ -148,7 +137,7 @@
         class="muted-label m-0"
         x-text="uploadState
           ? 'Wait for the current batch to finish, then drop these again.'
-          : 'Images and videos are added to the schedule.'"
+          : 'Images and videos are added to Enabled.'"
       ></p>
     </div>
   </div>

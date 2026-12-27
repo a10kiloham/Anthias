@@ -14,15 +14,13 @@
                 video 1× rule: the server clamps again regardless)
      label    — accessible label for the input
      title    — hover hint for the resting value (default 'Click to edit')
-     target   — hx-target ('#asset-table' default, '#playlist-tree' on
-                the playlists page)
-     schedule — truthy on the home table: posts return=schedule so the
-                endpoint answers with the asset-table partial
+     target   — hx-target (defaults to '#asset-table', the Assets
+                tab's tables)
 
    Resting state is a button showing the value; clicking it swaps in an
    input with the cursor already in it. Enter or leaving the field
-   saves; Escape cancels. The table polls are gated on focus, so a swap
-   can't eat a half-typed value.
+   saves; Escape cancels. The background poll is gated on focus, so a
+   swap can't eat a half-typed value.
 
    The two halves toggle with :hidden, not x-show: x-show reveals an
    element a frame late, after $nextTick, so focus() would land on a
@@ -33,7 +31,6 @@
       x-data="{ editing: false }"
       @submit="editing = false">
   {% csrf_token %}
-  {% if schedule %}<input type="hidden" name="return" value="schedule">{% endif %}
   <button type="button" x-ref="value" class="inline-edit__value" :hidden="editing"
           @click="editing = true; $nextTick(() => { $refs.input.focus(); $refs.input.select() })"
           title="{{ title|default:'Click to edit' }}"

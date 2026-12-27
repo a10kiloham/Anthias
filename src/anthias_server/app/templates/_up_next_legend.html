@@ -1,7 +1,7 @@
-{% comment %} The "Next: <name>" legend inside the now-playing
-   banner, just below the current asset's title. The banner lives in
-   the #asset-table partial, so the 5 s poll and every write keep the
-   legend fresh with no out-of-band plumbing. An empty up_next_name
+{% comment %} The "Next: <name>" legend inside the Playing tab's
+   now-playing card, just below the current asset's title. The card
+   lives in the #playing partial, so the 5 s poll and every skip keep
+   the legend fresh with no out-of-band plumbing. An empty up_next_name
    (viewer idle or unreachable) drops the element. {% endcomment %}
 {% if up_next_name %}
 <span id="up-next-legend" class="up-next-legend">

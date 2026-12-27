@@ -1,0 +1,26 @@
+{% extends "_layout.html" %}
+{% load static %}
+
+{% block title %}{% if player_name %}{{ player_name }} · {% endif %}Playing{% endblock %}
+
+{% block extra_head %}
+<script src="{% static 'dist/js/playing.js' %}" defer></script>
+{% endblock %}
+
+{% block main %}
+<div class="app-container">
+  <div class="page-header-bar">
+    <div class="page-header-bar__title">
+      <h1 class="page-header">Playing</h1>
+      <p class="page-header-bar__lede">
+        {% if player_name %}<strong>{{ player_name }}</strong> · {% endif %}What this screen is showing.
+        To change it, go to <a href="{% url 'anthias_app:assets' %}">Assets</a>.
+      </p>
+    </div>
+  </div>
+
+  {% comment %}Flash messages are emitted as toasts by _toasts.html (vendor.ts drainDjangoMessages()).{% endcomment %}
+
+  {% include "_playing.html" %}
+</div>
+{% endblock %}

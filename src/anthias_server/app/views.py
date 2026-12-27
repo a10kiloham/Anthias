@@ -377,16 +377,37 @@ def import_content(request: HttpRequest, provider: str) -> HttpResponse:
 @authorized
 @require_http_methods(['GET'])
 def home(request: HttpRequest) -> HttpResponse:
-    context = page_context.assets()
+    """The Playing tab: what is on screen and the sequence it sits in.
+    Read-only; everything is edited on the Assets tab."""
+    context = page_context.playing()
     context['active_nav'] = 'home'
-    return template(request, 'home.html', context)
+    return template(request, 'playing.html', context)
+
+
+@authorized
+@require_http_methods(['GET'])
+def playing_partial(request: HttpRequest) -> HttpResponse:
+    """HTMX endpoint for the Playing tab's body, polled every 5 s and
+    swapped in after a Previous / Next press."""
+    from django.shortcuts import render as _render
+
+    return _render(request, '_playing.html', page_context.playing())
+
+
+@authorized
+@require_http_methods(['GET'])
+def assets_page(request: HttpRequest) -> HttpResponse:
+    """The Assets tab: Enabled, Playlists and All assets."""
+    context = page_context.assets()
+    context['active_nav'] = 'assets'
+    return template(request, 'assets.html', context)
 
 
 @authorized
 @require_http_methods(['GET'])
 def assets_table_partial(request: HttpRequest) -> HttpResponse:
-    """HTMX endpoint for the table area only — re-rendered every 5s
-    by the home page and after every successful write."""
+    """HTMX endpoint for the Assets tab's three tables, re-rendered by
+    the background poll and after every successful write."""
     from django.shortcuts import render as _render
 
     context = page_context.assets()
@@ -1332,9 +1353,7 @@ def assets_inline_update(request: HttpRequest, asset_id: str) -> HttpResponse:
     re-rendered partial shows what actually stuck. Renaming propagates
     to every use by construction: the name lives on the shared Asset.
 
-    Same dual-surface convention as the playlist endpoints: a form that
-    posts ``return=schedule`` gets the asset-table partial back, the
-    playlists outline gets the tree.
+    Answers with the Assets tab's tables, like every other write.
     """
     from anthias_server.app.models import Asset, clamp_loops
 
@@ -1490,26 +1509,6 @@ def _bulk_ids(request: HttpRequest) -> list[str]:
     return [i for i in parts if i]
 
 
-def _bulk_playlist_ids(request: HttpRequest) -> list[str]:
-    """The playlists in a bulk selection (``playlist_ids`` = "a,b,c").
-
-    Sent alongside ``ids`` by the bulk bar when playlist rows are
-    ticked; absent from older clients, which select assets only.
-    """
-    raw = request.POST.get('playlist_ids', '')
-    return [i for i in (part.strip() for part in raw.split(',')) if i]
-
-
-def _bulk_summary(assets: int, playlists: int) -> str:
-    """'3 assets', '1 playlist' or '3 assets and 1 playlist'."""
-    parts = []
-    if assets:
-        parts.append(f'{assets} asset{_pluralize(assets)}')
-    if playlists:
-        parts.append(f'{playlists} playlist{_pluralize(playlists)}')
-    return ' and '.join(parts)
-
-
 def _pluralize(count: int, suffix: str = 's') -> str:
     return '' if count == 1 else suffix
 
@@ -1517,94 +1516,57 @@ def _pluralize(count: int, suffix: str = 's') -> str:
 @authorized
 @require_http_methods(['POST'])
 def assets_bulk_action(request: HttpRequest) -> HttpResponse:
-    """Enable / disable / delete a set of assets in one request.
+    """Delete a set of assets in one request.
 
-    Backs the home-page bulk-action bar. ``action`` is one of
-    enable/disable/delete and ``ids`` is the comma-separated selection.
-    A single table partial + viewer reload covers the whole batch
-    rather than one round-trip per row, which is the painful workaround
-    this feature replaces (#3046).
+    Backs the Assets tab's bulk bar for ticked library rows. ``ids``
+    is the comma-separated selection. A single table partial + viewer
+    reload covers the whole batch rather than one round-trip per row,
+    which is the painful workaround this feature replaced (#3046).
 
-    Enable / disable also take ``playlist_ids``: the playlist rows
-    ticked in the Schedule table. Ticking a playlist there ticks its
-    contents too, so the client sends the whole subtree and this view
-    applies the action to exactly what it was sent. Delete stays
-    asset-only; a playlist is deleted from its own row.
+    Enabling in bulk is ``add`` on ``playlist_items_action`` (each
+    asset gains a slot) and taking slots out is ``remove`` there, so
+    delete is the only action left on this endpoint.
     """
-    from anthias_server.app.models import Asset, Playlist
+    from anthias_server.app.models import Asset
 
     action = request.POST.get('action', '')
     ids = _bulk_ids(request)
-    playlist_ids = _bulk_playlist_ids(request) if action != 'delete' else []
-    # Toast on the degenerate cases instead of a silent no-toast 2xx —
+    # Toast on the degenerate cases instead of a silent no-toast 2xx -
     # the client's success gate treats the latter as success and would
     # clear the selection (e.g. an empty POST racing a table swap, or a
     # stale/typoed action value).
-    if action not in ('enable', 'disable', 'delete'):
+    if action != 'delete':
         return _asset_table_response(
             request,
             toast=('error', 'Unknown bulk action'),
         )
-    if not ids and not playlist_ids:
+    if not ids:
         return _asset_table_response(
             request,
             toast=('info', 'No assets selected'),
         )
 
-    if action == 'delete':
-        from anthias_server.app.helpers import delete_asset_with_file
+    from anthias_server.app.helpers import delete_asset_with_file
 
-        assets = list(Asset.objects.filter(asset_id__in=ids))
-        if not assets:
-            return _asset_table_response(
-                request,
-                toast=('info', 'No matching assets to delete'),
-            )
-        for asset in assets:
-            # Suppress the per-row viewer reload — a large batch would
-            # otherwise spam the pub/sub channel with one 'reload' per
-            # asset — and send a single reload after the batch instead.
-            delete_asset_with_file(asset, nudge_viewer=False)
-        ViewerPublisher.get_instance().send_to_viewer('reload')
-        count = len(assets)
+    assets = list(Asset.objects.filter(asset_id__in=ids))
+    if not assets:
         return _asset_table_response(
             request,
-            toast=(
-                'success',
-                f'{count} asset{_pluralize(count)} deleted',
-            ),
+            toast=('info', 'No matching assets to delete'),
         )
-
-    # Enable/disable have no model signals, so collapse to a single
-    # queryset UPDATE (one DB write regardless of selection size) plus
-    # one viewer reload. Count is taken from a separate matched-rows
-    # count(), NOT update()'s return value: some backends (and SQLite in
-    # some builds) report rows *changed*, so bulk-enabling already-
-    # enabled assets could return 0 even though the selection was valid.
-    # We want the count of rows the selection actually addressed.
-    enabled = action == 'enable'
-    qs = Asset.objects.filter(asset_id__in=ids)
-    count = qs.count()
-    # The Default playlist is the Schedule itself, never a row; keep a
-    # hand-built request from switching the whole schedule off.
-    playlist_qs = Playlist.objects.filter(
-        playlist_id__in=playlist_ids, is_default=False
-    )
-    playlist_count = playlist_qs.count()
-    if not count and not playlist_count:
-        # A genuinely empty match (stale ids) — toast so the client's
-        # success gate keeps the selection and the operator sees why.
-        return _asset_table_response(
-            request,
-            toast=('info', 'No matching assets selected'),
-        )
-    qs.update(is_enabled=enabled)
-    playlist_qs.update(is_enabled=enabled)
+    for asset in assets:
+        # Suppress the per-row viewer reload - a large batch would
+        # otherwise spam the pub/sub channel with one 'reload' per
+        # asset - and send a single reload after the batch instead.
+        delete_asset_with_file(asset, nudge_viewer=False)
     ViewerPublisher.get_instance().send_to_viewer('reload')
-    verb = 'enabled' if enabled else 'disabled'
+    count = len(assets)
     return _asset_table_response(
         request,
-        toast=('success', f'{_bulk_summary(count, playlist_count)} {verb}'),
+        toast=(
+            'success',
+            f'{count} asset{_pluralize(count)} deleted',
+        ),
     )
 
 
@@ -2071,15 +2033,17 @@ def assets_control(request: HttpRequest, command: str) -> HttpResponse:
     """Previous / Next playback. Dispatches the same Redis pub/sub
     command the API mixin sends.
 
-    An htmx POST (the header buttons) gets the table partial back so
-    the now-playing banner and the Next legend repaint immediately
+    An htmx POST (the Playing tab's arrows) gets that tab's body back
+    so the now-playing card and the Next legend repaint immediately
     instead of waiting for a full page reload; a plain form submit
     keeps the old redirect behaviour.
     """
     if command in ('previous', 'next'):
         ViewerPublisher.get_instance().send_to_viewer(command)
     if request.headers.get('HX-Request'):
-        return _asset_table_response(request)
+        from django.shortcuts import render as _render
+
+        return _render(request, '_playing.html', page_context.playing())
     return redirect(reverse('anthias_app:home'))
 
 
@@ -2128,7 +2092,7 @@ def _asset_table_response(
             'info': messages.info,
         }.get(toast[0], messages.info)
         _msg_fn(request, toast[1])
-    return redirect(reverse('anthias_app:home'))
+    return redirect(reverse('anthias_app:assets'))
 
 
 def _merge_hx_trigger(response: HttpResponse, key: str, value: Any) -> None:
@@ -3123,59 +3087,29 @@ def _playlists_response(
     *,
     toast: tuple[str, str] | None = None,
 ) -> HttpResponse:
-    """Shared response helper for the playlist write endpoints —
-    same contract as ``_asset_table_response``: HTMX requests get the
-    swapped partial, plain form submits fall back to a redirect, and
-    ``toast`` fires the client toast either way.
+    """Response helper for the playlist write endpoints.
 
-    Playlist rows also live in the home page's Schedule table, so the
-    same endpoints serve both surfaces: a form that posts
-    ``return=schedule`` gets the asset-table partial (and the home
-    redirect) instead of the playlist tree.
+    Playlists live on the Assets tab beside the assets, in the same
+    swapped partial, so this is ``_asset_table_response`` under the
+    name the playlist views have always called.
     """
-    if request.POST.get('return') == 'schedule':
-        return _asset_table_response(request, toast=toast)
-
-    from anthias_server.app.consumers import notify_asset_update
-
-    notify_asset_update()
-
-    if request.headers.get('HX-Request'):
-        from django.shortcuts import render as _render
-
-        response = _render(
-            request, '_playlist_tree.html', page_context.playlists()
-        )
-        if toast is not None:
-            _set_toast_header(response, toast[0], toast[1])
-        return response
-
-    if toast is not None:
-        _msg_fn = {
-            'success': messages.success,
-            'error': messages.error,
-            'info': messages.info,
-        }.get(toast[0], messages.info)
-        _msg_fn(request, toast[1])
-    return redirect('anthias_app:playlists')
+    return _asset_table_response(request, toast=toast)
 
 
 @authorized
 @require_http_methods(['GET'])
 def playlists(request: HttpRequest) -> HttpResponse:
-    context = page_context.playlists()
-    context['active_nav'] = 'playlists'
-    return template(request, 'playlists.html', context)
+    """The old Playlists page. Playlists are on the Assets tab now;
+    the address is kept so bookmarks land there."""
+    return redirect(reverse('anthias_app:assets') + '#playlists')
 
 
 @authorized
 @require_http_methods(['GET'])
 def playlists_table_partial(request: HttpRequest) -> HttpResponse:
-    """HTMX endpoint for the playlist tree only — re-rendered after
-    every successful write and by the background poll."""
-    from django.shortcuts import render as _render
-
-    return _render(request, '_playlist_tree.html', page_context.playlists())
+    """Kept for a browser tab still open on the old Playlists page:
+    answers with the Assets tab's tables."""
+    return assets_table_partial(request)
 
 
 @authorized
@@ -3183,7 +3117,7 @@ def playlists_table_partial(request: HttpRequest) -> HttpResponse:
 def playlists_create(request: HttpRequest) -> HttpResponse:
     from anthias_server.app.models import (
         Playlist,
-        prepend_playlist_to_default,
+        append_playlist_to_default,
     )
 
     name = (request.POST.get('name') or '').strip()
@@ -3191,19 +3125,24 @@ def playlists_create(request: HttpRequest) -> HttpResponse:
         return _playlists_response(
             request, toast=('error', 'A playlist needs a name')
         )
-    playlist = Playlist.objects.create(name=name)
-    # New playlists land as the first row of the Schedule list, and so
-    # as the first card under Default on the Playlists page: appended,
-    # the card rendered below every existing item and looked as though
-    # the create had done nothing until the operator scrolled for it.
-    prepend_playlist_to_default(playlist)
+    # A playlist made here starts out of Enabled: it is empty, and the
+    # operator fills it before it should hold a place in the sequence.
+    # (One created through the API keeps the API's default, enabled.)
+    playlist = Playlist.objects.create(name=name, is_enabled=False)
+    # Last in the Default playlist, so that switching it on later adds
+    # it to the end of Enabled, the way adding an asset does.
+    append_playlist_to_default(playlist)
     ViewerPublisher.get_instance().send_to_viewer('reload')
     response = _playlists_response(
-        request, toast=('success', 'Playlist created')
+        request,
+        toast=(
+            'success',
+            'Playlist created. Add assets, then switch it on to play it.',
+        ),
     )
     if request.headers.get('HX-Request'):
-        # playlists.ts scrolls the new card into view and clears the
-        # name box on this event.
+        # board.ts opens the new card, scrolls it into view and clears
+        # the name box on this event.
         _merge_hx_trigger(
             response, 'playlist-created', {'id': playlist.playlist_id}
         )
@@ -3213,10 +3152,11 @@ def playlists_create(request: HttpRequest) -> HttpResponse:
 @authorized
 @require_http_methods(['POST'])
 def playlists_delete(request: HttpRequest, playlist_id: str) -> HttpResponse:
-    from anthias_server.app.models import (
-        Playlist,
-        append_playlist_to_default,
+    from anthias_server.app.helpers import (
+        park_playlist,
+        switch_off_unscheduled,
     )
+    from anthias_server.app.models import Playlist
 
     playlist = Playlist.objects.filter(playlist_id=playlist_id).first()
     if playlist is None:
@@ -3231,12 +3171,22 @@ def playlists_delete(request: HttpRequest, playlist_id: str) -> HttpResponse:
         for item in playlist.items.select_related('child_playlist')
         if item.child_playlist is not None
     ]
+    asset_ids = [
+        str(asset_id)
+        for asset_id in playlist.items.filter(asset__isnull=False).values_list(
+            'asset_id', flat=True
+        )
+    ]
     playlist.delete()
-    # Cascade removed the children's parent items; re-home them so
-    # their content stays visible (and playing) in the Schedule list.
+    # The cascade took this playlist's slots with it; an asset that
+    # was only in here is now in no list, so it is off.
+    switch_off_unscheduled(asset_ids)
+    # Cascade removed the children's parent items. They become
+    # top-level playlists, switched off: nothing the operator did not
+    # ask for starts playing, and nothing is lost.
     for child in orphaned_children:
         child.refresh_from_db()
-        append_playlist_to_default(child)
+        park_playlist(child)
     ViewerPublisher.get_instance().send_to_viewer('reload')
     return _playlists_response(request, toast=('success', 'Playlist deleted'))
 
@@ -3248,13 +3198,24 @@ def playlists_toggle(request: HttpRequest, playlist_id: str) -> HttpResponse:
 
     toast: tuple[str, str] | None = None
     playlist = Playlist.objects.filter(playlist_id=playlist_id).first()
+    if playlist is not None and playlist.is_default:
+        # The Default playlist IS Enabled. Switching it off would
+        # blank the screen, and the page offers no switch to undo it.
+        return _playlists_response(
+            request, toast=('error', 'Enabled cannot be switched off')
+        )
     if playlist is not None:
         playlist.is_enabled = not playlist.is_enabled
         playlist.save()
         ViewerPublisher.get_instance().send_to_viewer('reload')
         toast = (
             'success',
-            f'Playlist {"enabled" if playlist.is_enabled else "disabled"}',
+            f'“{playlist.name}” '
+            + (
+                'added to Enabled'
+                if playlist.is_enabled
+                else 'taken out of Enabled'
+            ),
         )
     return _playlists_response(request, toast=toast)
 
@@ -3284,8 +3245,8 @@ def playlists_toggle_repeat(
 @authorized
 @require_http_methods(['POST'])
 def playlists_schedule(request: HttpRequest, playlist_id: str) -> HttpResponse:
-    """Save the per-playlist window: day-of-week checkboxes and an
-    optional time-of-day pair."""
+    """Save a playlist's settings panel: its name, and its window
+    (day-of-week checkboxes and an optional time-of-day pair)."""
     from anthias_server.app.models import ALL_DAYS, Playlist
 
     playlist = Playlist.objects.filter(playlist_id=playlist_id).first()
@@ -3335,12 +3296,17 @@ def playlists_schedule(request: HttpRequest, playlist_id: str) -> HttpResponse:
             ),
         )
 
+    # The same panel renames the playlist. An empty or absent name
+    # leaves it alone, so older forms that post hours only still work.
+    name = (request.POST.get('name') or '').strip()
+    if name and not playlist.is_default:
+        playlist.name = name
     playlist.play_time_from = play_time_from
     playlist.play_time_to = play_time_to
     playlist.play_days = json.dumps(sorted(set(days)) or list(ALL_DAYS))
     playlist.save()
     ViewerPublisher.get_instance().send_to_viewer('reload')
-    return _playlists_response(request, toast=('success', 'Schedule saved'))
+    return _playlists_response(request, toast=('success', 'Playlist saved'))
 
 
 @authorized
@@ -3353,7 +3319,8 @@ def playlist_add_asset(request: HttpRequest, playlist_id: str) -> HttpResponse:
     older forms keep working. Duplicates are allowed by design — each
     row is an independent occurrence.
     """
-    from anthias_server.app.models import Asset, Playlist, PlaylistItem
+    from anthias_server.app.helpers import add_assets_to_playlist
+    from anthias_server.app.models import Asset, Playlist
 
     playlist = Playlist.objects.filter(playlist_id=playlist_id).first()
     requested_ids = [i for i in request.POST.getlist('asset_ids') if i.strip()]
@@ -3373,12 +3340,13 @@ def playlist_add_asset(request: HttpRequest, playlist_id: str) -> HttpResponse:
         return _playlists_response(
             request, toast=('error', 'Asset or playlist not found')
         )
-    last = playlist.items.order_by('-position').first()
-    position = last.position + 1 if last else 0
-    PlaylistItem.objects.bulk_create(
-        PlaylistItem(playlist=playlist, asset=asset, position=position + i)
-        for i, asset in enumerate(to_add)
+    added, left_out = add_assets_to_playlist(
+        [asset.asset_id for asset in to_add], playlist
     )
+    if not added:
+        return _playlists_response(
+            request, toast=('error', '. '.join(left_out) or 'Nothing to add')
+        )
     ViewerPublisher.get_instance().send_to_viewer('reload')
     if len(to_add) == 1:
         toast_msg = f'Added “{to_add[0].name}”'
@@ -3444,24 +3412,62 @@ def playlist_nest(request: HttpRequest, playlist_id: str) -> HttpResponse:
 def playlist_remove_item(
     request: HttpRequest, playlist_id: str, item_id: int
 ) -> HttpResponse:
-    from anthias_server.app.models import (
-        PlaylistItem,
-        append_playlist_to_default,
-    )
+    """A row's ``x``: take one slot out of its playlist.
 
-    item = PlaylistItem.objects.filter(
-        id=item_id, playlist_id=playlist_id
-    ).first()
-    if item is not None:
-        child = item.child_playlist
-        item.delete()
-        # An un-nested playlist returns to the end of the Schedule
-        # list rather than becoming an invisible root.
-        if child is not None:
-            child.refresh_from_db()
-            append_playlist_to_default(child)
-        ViewerPublisher.get_instance().send_to_viewer('reload')
-    return _playlists_response(request, toast=('success', 'Item removed'))
+    The file is kept. A playlist row is parked, not deleted: it stays
+    under Playlists with its content.
+    """
+    from anthias_server.app.helpers import remove_playlist_items
+    from anthias_server.app.models import PlaylistItem
+
+    item = (
+        PlaylistItem.objects.filter(id=item_id, playlist_id=playlist_id)
+        .select_related('asset', 'child_playlist', 'playlist')
+        .first()
+    )
+    if item is None:
+        return _playlists_response(request)
+    toast = _removed_toast([item])
+    remove_playlist_items([item.id])
+    ViewerPublisher.get_instance().send_to_viewer('reload')
+    return _playlists_response(request, toast=('success', toast))
+
+
+def _removed_toast(items: list[Any]) -> str:
+    """What a removal did, in the operator's words.
+
+    One row gets a sentence naming it and where it left; several get a
+    count. Either way it says the files are still there, because the
+    same ``x`` shape deletes for good on a library row.
+    """
+    assets = [item for item in items if item.asset is not None]
+    playlists = [item for item in items if item.child_playlist is not None]
+    if len(items) == 1:
+        item = items[0]
+        where = (
+            'Enabled'
+            if item.playlist.is_default
+            else f'“{item.playlist.name}”'
+        )
+        if item.child_playlist is not None:
+            return (
+                f'“{item.child_playlist.name}” taken out of {where}. '
+                'It is still under Playlists.'
+            )
+        name = item.asset.name or 'Asset'
+        return f'“{name}” removed from {where}. The file is kept.'
+    parts = []
+    if assets:
+        parts.append(
+            f'Removed {_item_count(len(assets))}. The files are kept.'
+        )
+    if playlists:
+        count = len(playlists)
+        parts.append(
+            f'{count} playlist{_pluralize(count)} switched off: still '
+            'under Playlists.'
+        )
+    return ' '.join(parts)
 
 
 @authorized
@@ -3511,7 +3517,7 @@ def playlist_move_item(
 
 
 PLAYLIST_ITEM_ACTIONS = frozenset(
-    {'move', 'copy', 'duplicate', 'remove', 'enable', 'disable'}
+    {'move', 'copy', 'duplicate', 'remove', 'add'}
 )
 
 
@@ -3522,18 +3528,27 @@ def _item_count(count: int) -> str:
 @authorized
 @require_http_methods(['POST'])
 def playlist_items_action(request: HttpRequest) -> HttpResponse:
-    """One action on a selection of playlist rows, from any playlists.
+    """One action on a selection of rows of the Assets tab.
 
-    The Playlists page posts here for a drag and drop (``move``, or
-    ``copy`` with a modifier key), for the bulk bar and for a row's
-    duplicate button. ``item_ids`` is a comma-separated list of
-    ``PlaylistItem`` ids in on-screen order. ``move`` and ``copy``
-    also take ``target_playlist_id`` and, optionally,
-    ``before_item_id``.
+    Every drag and drop, the bulk bar and the rows' own buttons post
+    here.
+
+    - ``move`` / ``copy``: ``item_ids`` (``PlaylistItem`` ids, comma
+      separated, in on-screen order) go to ``target_playlist_id``,
+      before ``before_item_id`` or at the end.
+    - ``add``: ``ids`` (asset ids of library rows, comma separated)
+      each gain a slot in ``target_playlist_id``, placed the same
+      way. This is how an asset is enabled. One that is still
+      processing, or whose processing failed, is refused.
+    - ``duplicate``: each item gains a twin directly after itself.
+    - ``remove``: the slots go; the files stay. A playlist row is
+      switched off and kept under Playlists.
     """
     from anthias_server.app.helpers import (
+        add_assets_to_playlist,
         duplicate_playlist_items,
         place_playlist_items,
+        remove_playlist_items,
     )
     from anthias_server.app.models import Playlist, PlaylistItem
 
@@ -3550,13 +3565,16 @@ def playlist_items_action(request: HttpRequest) -> HttpResponse:
         return _playlists_response(
             request, toast=('error', 'Could not read the selection')
         )
-    if action not in PLAYLIST_ITEM_ACTIONS or not item_ids:
+    asset_ids = _bulk_ids(request) if action == 'add' else []
+    if action not in PLAYLIST_ITEM_ACTIONS:
+        return _playlists_response(request, toast=('error', 'Unknown action'))
+    if not (item_ids or asset_ids):
         return _playlists_response(
             request, toast=('error', 'Select at least one item first')
         )
 
     skipped: list[str] = []
-    if action in ('move', 'copy'):
+    if action in ('move', 'copy', 'add'):
         target = Playlist.objects.filter(
             playlist_id=request.POST.get('target_playlist_id', '')
         ).first()
@@ -3564,52 +3582,37 @@ def playlist_items_action(request: HttpRequest) -> HttpResponse:
             return _playlists_response(
                 request, toast=('error', 'Choose a playlist first')
             )
-        count, skipped = place_playlist_items(
-            item_ids,
-            target,
-            before_item_id=before_item_id,
-            copy=action == 'copy',
-        )
-        where = 'Home' if target.is_default else f'“{target.name}”'
-        verb = 'Copied' if action == 'copy' else 'Moved'
-        done = f'{verb} {_item_count(count)} to {where}'
+        where = 'Enabled' if target.is_default else f'“{target.name}”'
+        if action == 'add':
+            count, skipped = add_assets_to_playlist(
+                asset_ids, target, before_item_id=before_item_id
+            )
+            done = f'Added {_item_count(count)} to {where}'
+            if not count and not skipped:
+                skipped.append('Nothing to add')
+        else:
+            count, skipped = place_playlist_items(
+                item_ids,
+                target,
+                before_item_id=before_item_id,
+                copy=action == 'copy',
+            )
+            verb = 'Copied' if action == 'copy' else 'Moved'
+            done = f'{verb} {_item_count(count)} to {where}'
     elif action == 'duplicate':
         count, skipped = duplicate_playlist_items(item_ids)
         done = f'Duplicated {_item_count(count)}'
     else:
         items = list(
             PlaylistItem.objects.filter(id__in=item_ids).select_related(
-                'asset', 'child_playlist'
+                'asset', 'child_playlist', 'playlist'
             )
         )
-        count = 0
-        if action == 'remove':
-            for item in items:
-                if item.child_playlist is not None:
-                    skipped.append(
-                        f'“{item.child_playlist.name}” is a playlist: '
-                        'use its delete button'
-                    )
-                    continue
-                item.delete()
-                count += 1
-            done = f'Removed {_item_count(count)}'
-        else:
-            enable = action == 'enable'
-            changed: set[str] = set()
-            for item in items:
-                subject = item.asset or item.child_playlist
-                if subject is None:
-                    continue
-                key = f'{type(subject).__name__}:{subject.pk}'
-                if key not in changed and subject.is_enabled != enable:
-                    subject.is_enabled = enable
-                    subject.save()
-                changed.add(key)
-                count += 1
-            done = (
-                f'{"Enabled" if enable else "Disabled"} {_item_count(count)}'
-            )
+        done = _removed_toast(items) if items else ''
+        assets_removed, playlists_parked = remove_playlist_items(item_ids)
+        count = assets_removed + playlists_parked
+        if not count:
+            skipped.append('Those rows are already gone')
 
     if count:
         ViewerPublisher.get_instance().send_to_viewer('reload')
@@ -3620,6 +3623,18 @@ def playlist_items_action(request: HttpRequest) -> HttpResponse:
             toast=('error', f'{done}. {text}' if count else text),
         )
     return _playlists_response(request, toast=('success', done))
+
+
+@authorized
+@require_http_methods(['POST'])
+def assets_library_order(request: HttpRequest) -> HttpResponse:
+    """Persist the order of the "All assets" table (``ids`` = "a,b,c",
+    the same body shape as ``assets_order``). Not a playback change,
+    so the viewer is not woken."""
+    from anthias_server.app.helpers import save_library_order
+
+    save_library_order(_bulk_ids(request))
+    return _asset_table_response(request)
 
 
 @authorized

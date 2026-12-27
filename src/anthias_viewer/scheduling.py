@@ -39,10 +39,14 @@ def get_specific_asset(asset_id: str) -> dict[str, Any] | None:
         return None
 
 
+# Asset attributes that are not playback data: Django's row state, the
+# file hash, where the row sits in the Assets page's library, and the
+# save-time flag ``Asset.save`` leaves on an instance.
+_NOT_PLAYBACK = frozenset({'_state', 'md5', 'library_order', '_switched_on'})
+
+
 def _asset_to_dict(asset: Asset) -> dict[str, Any]:
-    return {
-        k: v for k, v in asset.__dict__.items() if k not in ['_state', 'md5']
-    }
+    return {k: v for k, v in asset.__dict__.items() if k not in _NOT_PLAYBACK}
 
 
 def _occurrence_to_dict(occurrence: Occurrence) -> dict[str, Any]:
@@ -105,6 +109,11 @@ class Scheduler:
         self.assets: list[dict[str, Any]] = []
         self.counter: int = 0
         self.current_asset_id: str | None = None
+        # The playlist slot on screen (see ``Occurrence``): the same
+        # asset can hold several slots, so the dashboard needs this
+        # to outline the right row. None for an asset the operator
+        # jumped to, which is not played from a slot.
+        self.current_occurrence_id: str | None = None
         self.deadline: datetime | None = None
         self.extra_asset: str | None = None
         self.extra_asset_from_playlist: bool = False
@@ -155,6 +164,7 @@ class Scheduler:
                     and not touch_home_expired(candidate.get('end_date'))
                 ):
                     self.current_asset_id = requested
+                    self.current_occurrence_id = candidate.get('occurrence_id')
                     return candidate
             logger.info(
                 'Queued asset %s left the active playlist before it '
@@ -166,6 +176,7 @@ class Scheduler:
             asset = get_specific_asset(self.extra_asset)
             if asset and not asset['is_processing']:
                 self.current_asset_id = self.extra_asset
+                self.current_occurrence_id = None
                 self.extra_asset = None
                 return asset
             # An operator asked to jump to a specific asset that has
@@ -183,6 +194,7 @@ class Scheduler:
         logger.debug('get_next_asset after refresh')
         if not self.assets:
             self.current_asset_id = None
+            self.current_occurrence_id = None
             return None
 
         # Walk at most one full cycle looking for an occurrence that
@@ -214,6 +226,7 @@ class Scheduler:
                 '(repeat=False playlists exhausted)'
             )
             self.current_asset_id = None
+            self.current_occurrence_id = None
             return None
 
         logger.debug(
@@ -225,6 +238,7 @@ class Scheduler:
 
         self._mark_played(current_asset)
         self.current_asset_id = current_asset.get('asset_id')
+        self.current_occurrence_id = current_asset.get('occurrence_id')
         return current_asset
 
     def peek_next_asset(self) -> dict[str, Any] | None:

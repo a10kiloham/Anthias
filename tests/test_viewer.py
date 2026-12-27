@@ -6073,3 +6073,117 @@ def test_wait_for_server_logs_when_it_gives_up(
         finally:
             logging.disable(logging.CRITICAL)
     assert any('did not answer' in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# send_playback_state_to_server — what the Playing tab asks the viewer
+# ---------------------------------------------------------------------------
+#
+# The reply names the slot on screen and the slot that comes next, not
+# only the assets: the same asset can be in the sequence several times
+# and the dashboard outlines one row.
+
+
+def test_playback_state_reply_names_the_current_and_next_slots() -> None:
+    scheduler = mock.Mock()
+    scheduler.current_asset_id = 'asset-1'
+    scheduler.current_occurrence_id = '12/7'
+    scheduler.peek_next_asset.return_value = {
+        'asset_id': 'asset-2',
+        'name': 'Second',
+        'occurrence_id': '13',
+    }
+    with (
+        mock.patch.object(viewer, 'scheduler', scheduler),
+        mock.patch.object(viewer, 'reply_sender') as sender,
+    ):
+        viewer.send_playback_state_to_server('corr-1')
+    sender.send.assert_called_once_with(
+        'corr-1',
+        {
+            'current_asset_id': 'asset-1',
+            'current_occurrence_id': '12/7',
+            'next_asset_id': 'asset-2',
+            'next_asset_name': 'Second',
+            'next_occurrence_id': '13',
+        },
+    )
+
+
+def test_playback_state_reply_has_no_slot_for_a_jumped_to_asset() -> None:
+    """An asset the operator jumped to is not played from a slot, and
+    one queued to play next the same way comes back from the database
+    without an occurrence id. Both keys are still present, as None, so
+    the dashboard falls back to matching by asset."""
+    scheduler = mock.Mock()
+    scheduler.current_asset_id = 'asset-1'
+    scheduler.current_occurrence_id = None
+    scheduler.peek_next_asset.return_value = {
+        'asset_id': 'asset-2',
+        'name': 'Second',
+    }
+    with (
+        mock.patch.object(viewer, 'scheduler', scheduler),
+        mock.patch.object(viewer, 'reply_sender') as sender,
+    ):
+        viewer.send_playback_state_to_server('corr-1')
+    reply = sender.send.call_args[0][1]
+    assert reply['current_occurrence_id'] is None
+    assert reply['next_occurrence_id'] is None
+    assert reply['next_asset_id'] == 'asset-2'
+
+
+def test_playback_state_reply_when_nothing_comes_next() -> None:
+    scheduler = mock.Mock()
+    scheduler.current_asset_id = 'asset-1'
+    scheduler.current_occurrence_id = '4'
+    scheduler.peek_next_asset.return_value = None
+    with (
+        mock.patch.object(viewer, 'scheduler', scheduler),
+        mock.patch.object(viewer, 'reply_sender') as sender,
+    ):
+        viewer.send_playback_state_to_server('corr-1')
+    sender.send.assert_called_once_with(
+        'corr-1',
+        {
+            'current_asset_id': 'asset-1',
+            'current_occurrence_id': '4',
+            'next_asset_id': None,
+            'next_asset_name': None,
+            'next_occurrence_id': None,
+        },
+    )
+
+
+def test_playback_state_reply_before_the_scheduler_exists() -> None:
+    """Asked during startup, the viewer answers at once with the same
+    five keys, all None, so the server's wait does not run out."""
+    with (
+        mock.patch.object(viewer, 'scheduler', None),
+        mock.patch.object(viewer, 'reply_sender') as sender,
+    ):
+        viewer.send_playback_state_to_server('corr-1')
+    sender.send.assert_called_once_with(
+        'corr-1',
+        {
+            'current_asset_id': None,
+            'current_occurrence_id': None,
+            'next_asset_id': None,
+            'next_asset_name': None,
+            'next_occurrence_id': None,
+        },
+    )
+
+
+@pytest.mark.parametrize('correlation_id', [None, ''])
+def test_playback_state_without_a_correlation_id_sends_nothing(
+    correlation_id: str | None,
+) -> None:
+    scheduler = mock.Mock()
+    with (
+        mock.patch.object(viewer, 'scheduler', scheduler),
+        mock.patch.object(viewer, 'reply_sender') as sender,
+    ):
+        viewer.send_playback_state_to_server(correlation_id)
+    sender.send.assert_not_called()
+    scheduler.peek_next_asset.assert_not_called()

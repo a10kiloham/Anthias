@@ -1,10 +1,15 @@
-{% comment %} Floating bulk-action bar (#3046). Shown whenever one or
-   more rows are selected (selectedIds is the homeApp Alpine state).
-   Enable / Disable / Delete each POST the comma-joined selection to
-   assets_bulk_action and swap the table partial back; Edit opens the
-   bulk-edit modal. selectedIds is read at submit time via the hidden
-   ``ids`` input's :value binding, so it always reflects the live
-   selection. On a successful action the selection is cleared.
+{% comment %} Floating bulk bar for the Assets tab. board.ts owns the
+   ticked rows and publishes them to homeApp as two lists: selectedItems
+   (slots, in Enabled or a playlist) and selectedIds (library rows).
+   Ticking one kind clears the other, so the bar shows one set of
+   actions at a time:
+
+     slots    Remove · Duplicate · Move to / Copy to
+     library  Add to · Edit · Delete
+
+   The buttons call boardBulk() (board.ts), which posts the action and
+   swaps the tables. The bar sits outside #asset-table, so the lists a
+   slot can go to arrive through syncTargets() after every swap.
 {% endcomment %}
 <div
   class="bulk-bar"
@@ -20,60 +25,62 @@
       <span><strong x-text="selectionLabel()"></strong> selected</span>
     </div>
 
-    <div class="bulk-bar__actions">
-      <form
-        method="post"
-        action="{% url 'anthias_app:assets_bulk_action' %}"
-        hx-post="{% url 'anthias_app:assets_bulk_action' %}"
-        hx-target="#asset-table"
-        hx-swap="outerHTML"
-        hx-on::after-request="if (window.bulkSucceeded(event)) window.dispatchEvent(new CustomEvent('bulk-done'))"
-        class="inline m-0"
-      >
-        {% csrf_token %}
-        <input type="hidden" name="action" value="enable">
-        <input type="hidden" name="ids" :value="selectedIds.join(',')">
-        <input type="hidden" name="playlist_ids" :value="selectedPlaylists.join(',')">
-        <button type="submit" class="app-btn app-btn-light app-btn-pill">
-          <i class="ti ti-toggle-right"></i><span>Enable</span>
+    <div class="bulk-bar__actions" x-show="selectedItems.length">
+      <button type="button" class="app-btn app-btn-light app-btn-pill" @click="boardBulk('remove')"
+              title="Take the selected rows out of their lists. The files are kept.">
+        <i class="ti ti-x"></i><span>Remove</span>
+      </button>
+      <button type="button" class="app-btn app-btn-light app-btn-pill" @click="boardBulk('duplicate')"
+              title="Add each selected row again, right after itself">
+        <i class="ti ti-copy-plus"></i><span>Duplicate</span>
+      </button>
+      <span class="bulk-bar__group">
+        <label class="sr-only" for="bulk-move-target">List to move or copy to</label>
+        <select id="bulk-move-target" class="app-input" x-model="bulkTarget">
+          <template x-for="t in targets" :key="t.playlist_id">
+            <option :value="t.playlist_id" :selected="t.playlist_id === bulkTarget" x-text="'– '.repeat(t.depth) + t.label"></option>
+          </template>
+        </select>
+        <button type="button" class="app-btn app-btn-primary app-btn-pill" @click="boardBulk('move', bulkTarget)"
+                title="Move the selected rows to that list">
+          <i class="ti ti-arrow-right"></i><span>Move</span>
         </button>
-      </form>
-
-      <form
-        method="post"
-        action="{% url 'anthias_app:assets_bulk_action' %}"
-        hx-post="{% url 'anthias_app:assets_bulk_action' %}"
-        hx-target="#asset-table"
-        hx-swap="outerHTML"
-        hx-on::after-request="if (window.bulkSucceeded(event)) window.dispatchEvent(new CustomEvent('bulk-done'))"
-        class="inline m-0"
-      >
-        {% csrf_token %}
-        <input type="hidden" name="action" value="disable">
-        <input type="hidden" name="ids" :value="selectedIds.join(',')">
-        <input type="hidden" name="playlist_ids" :value="selectedPlaylists.join(',')">
-        <button type="submit" class="app-btn app-btn-light app-btn-pill">
-          <i class="ti ti-player-pause"></i><span>Disable</span>
+        <button type="button" class="app-btn app-btn-light app-btn-pill" @click="boardBulk('copy', bulkTarget)"
+                title="Add the selected rows to that list and keep them here too">
+          <i class="ti ti-copy"></i><span>Copy</span>
         </button>
-      </form>
+      </span>
+    </div>
 
-      <button type="button" class="app-btn app-btn-light app-btn-pill" @click="openBulkEdit()" :disabled="!selectedIds.length">
+    <div class="bulk-bar__actions" x-show="selectedIds.length">
+      <span class="bulk-bar__group">
+        <label class="sr-only" for="bulk-add-target">List to add to</label>
+        <select id="bulk-add-target" class="app-input" x-model="bulkTarget">
+          <template x-for="t in targets" :key="t.playlist_id">
+            <option :value="t.playlist_id" :selected="t.playlist_id === bulkTarget" x-text="'– '.repeat(t.depth) + t.label"></option>
+          </template>
+        </select>
+        <button type="button" class="app-btn app-btn-primary app-btn-pill" @click="boardBulk('add', bulkTarget)"
+                title="Add the selected assets to that list">
+          <i class="ti ti-plus"></i><span>Add to</span>
+        </button>
+      </span>
+      <button type="button" class="app-btn app-btn-light app-btn-pill" @click="openBulkEdit()">
         <i class="ti ti-pencil"></i><span>Edit</span>
       </button>
-
-      <button type="button" class="app-btn app-btn-danger app-btn-pill" @click="bulkDeleteOpen = true" :disabled="!selectedIds.length">
+      <button type="button" class="app-btn app-btn-danger app-btn-pill" @click="bulkDeleteOpen = true">
         <i class="ti ti-trash"></i><span>Delete</span>
       </button>
-
-      <button type="button" class="app-btn app-btn-icon bulk-bar__clear" @click="clearSelection()" title="Clear selection" aria-label="Clear selection">
-        <i class="ti ti-x"></i>
-      </button>
     </div>
+
+    <button type="button" class="app-btn app-btn-icon bulk-bar__clear" @click="clearSelection()" title="Clear selection" aria-label="Clear selection">
+      <i class="ti ti-x"></i>
+    </button>
   </div>
 </div>
 
 {% comment %} Bulk delete confirmation — mirrors the single-asset
-   delete prompt in home.html. {% endcomment %}
+   delete prompt in assets.html. {% endcomment %}
 <div
   x-show="bulkDeleteOpen"
   x-cloak
@@ -93,9 +100,9 @@
       <p class="m-0">
         You're about to delete
         <strong><span x-text="selectedIds.length"></span>
-          <span x-text="selectedIds.length === 1 ? 'asset' : 'assets'"></span></strong>.
-        This action cannot be undone.
-        <span x-show="selectedPlaylists.length">Selected playlists are kept.</span>
+          <span x-text="selectedIds.length === 1 ? 'asset' : 'assets'"></span></strong>
+        and their files. They are also taken out of Enabled and of every
+        playlist. This cannot be undone.
       </p>
     </div>
     <div class="modal-card__footer">

@@ -37,6 +37,9 @@
         hx-target="#asset-table"
         hx-swap="outerHTML"
         hx-on::after-request="if (window.bulkSucceeded(event)) window.dispatchEvent(new CustomEvent('bulk-done', {detail: {closeEdit: true}}))"
+        {% comment %} Created by the x-if above, after htmx scanned
+           the page: tell htmx about it, or Apply reloads the page. {% endcomment %}
+        x-init="window.htmx && window.htmx.process($el)"
         x-data="{ applyDuration: false, applyLoops: false, applyTime: false, applyDays: false, applyNocache: false, applySkip: false }"
       >
         {% csrf_token %}

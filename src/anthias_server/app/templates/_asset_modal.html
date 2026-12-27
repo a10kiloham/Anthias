@@ -170,7 +170,7 @@
         <div class="modal-card__body" style="padding-top: 0">
           {% comment %} The dashed dropzone reads as a drop target, and
              it is one — but it carries no drop handler of its own. The
-             page-wide listeners in home.html own every file drop on
+             page-wide listeners in assets.html own every file drop on
              this page, including the ones released in here, so there
              is exactly one path into uploadFiles() and no chance of a
              drop being handled twice. All this element does is echo
@@ -426,7 +426,11 @@
           },
           advancedOpen: false,
         }"
-        x-init="advancedOpen = !hasAdvancedDefaults"
+        {% comment %} The second statement: this form is created by
+           the x-if above, after htmx scanned the page, so htmx has
+           to be told about it or the hx- attributes do nothing and
+           Save reloads the page. {% endcomment %}
+        x-init="advancedOpen = !hasAdvancedDefaults; window.htmx && window.htmx.process($el)"
       >
         {% csrf_token %}
         <div class="modal-card__body">

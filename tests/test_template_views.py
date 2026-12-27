@@ -27,7 +27,14 @@ from django.utils import timezone
 from anthias_common import storage_health
 from anthias_common.utils import STAGED_UPLOAD_DIR
 from anthias_server.app import page_context
-from anthias_server.app.models import DURATION_S_MAX, Asset
+from anthias_server.app.models import (
+    DURATION_S_MAX,
+    Asset,
+    Playlist,
+    PlaylistItem,
+    get_default_playlist,
+)
+from anthias_server.app.playlist_eval import expand_occurrences
 from anthias_server.app.templatetags.asset_filters import to_json
 from anthias_server.settings import settings
 
@@ -53,27 +60,212 @@ def asset() -> Asset:
     )
 
 
+def _row(body: str, marker: str) -> str:
+    """The markup of the one row of the Assets board that carries
+    ``marker`` (one of its ``data-`` attributes), from its ``<li`` to
+    its ``</li>``. For rows with no rows inside them: a slot or a
+    library row, not a playlist card."""
+    at = body.index(marker)
+    return body[body.rindex('<li ', 0, at) : body.index('</li>', at)]
+
+
+def _slot_row(body: str, item: PlaylistItem) -> str:
+    return _row(body, f'data-item-id="{item.id}"')
+
+
+def _library_row(body: str, asset: Asset) -> str:
+    return _row(body, f'data-asset-id="{asset.asset_id}" data-kind="library"')
+
+
+def _playing_rows(body: str) -> list[tuple[str, str]]:
+    """``(classes after "playing-row", title)`` for each row of the
+    Playing tab's sequence, in page order, nested rows included."""
+    rows = []
+    for chunk in body.split('<li class="playing-row ')[1:]:
+        classes = chunk.split('"', 1)[0]
+        if 'playing-row--empty' in classes:
+            continue
+        title = chunk.split('playing-row__title">', 1)[1].split('<', 1)[0]
+        rows.append((classes, title))
+    return rows
+
+
+def _webpage(name: str, **overrides: Any) -> Asset:
+    now = timezone.now()
+    fields: dict[str, Any] = {
+        'name': name,
+        'uri': 'https://example.com',
+        'mimetype': 'webpage',
+        'duration': 10,
+        'is_enabled': True,
+        'is_processing': False,
+        'play_order': 0,
+        'start_date': now,
+        'end_date': now + timedelta(days=30),
+    }
+    fields.update(overrides)
+    return Asset.objects.create(**fields)
+
+
 # ---------------------------------------------------------------------------
 # GET (rendering) paths
 
 
 @pytest.mark.django_db
 def test_home_renders(client: Client, asset: Asset) -> None:
+    """``/`` is the Playing tab: its heading, the enabled asset as a
+    row of the sequence, and a link to where things are changed."""
     response = client.get(reverse('anthias_app:home'))
     assert response.status_code == 200
     body = response.content.decode()
-    assert 'Live Overview and Asset Management' in body
-    assert (asset.name or '') in body
+    assert '<h1 class="page-header">Playing</h1>' in body
+    assert _playing_rows(body) == [('playing-row--asset', asset.name)]
+    assert f'<a href="{reverse("anthias_app:assets")}">Assets</a>' in body
 
 
 @pytest.mark.django_db
-def test_home_exposes_apps_tab_and_store_index(client: Client) -> None:
+def test_assets_page_renders_its_three_sections(
+    client: Client, asset: Asset
+) -> None:
+    """``/assets/`` is the Assets tab: Enabled, Playlists and All
+    assets, in that order, with the asset as a slot of Enabled and as
+    a row of the library."""
+    response = client.get(reverse('anthias_app:assets'))
+    assert response.status_code == 200
+    body = response.content.decode()
+    assert '<h1 class="page-header">Assets</h1>' in body
+    assert 'id="add-asset-button"' in body
+    assert (
+        body.index('<section id="enabled-section"')
+        < body.index('<section id="playlists"')
+        < body.index('<section id="library-section"')
+    )
+    item = get_default_playlist().items.get(asset=asset)
+    enabled = body[
+        body.index('<section id="enabled-section"') : body.index(
+            '<section id="playlists"'
+        )
+    ]
+    library = body[body.index('<section id="library-section"') :]
+    assert f'data-item-id="{item.id}"' in enabled
+    assert f'data-asset-id="{asset.asset_id}" data-kind="library"' in library
+    assert 'No playlists yet.' in body
+
+
+@pytest.mark.django_db
+def test_navbar_has_playing_and_assets_tabs(client: Client) -> None:
+    """The two tabs are Playing and Assets, each marked current on
+    its own page. Playlists no longer has a tab: it is a section of
+    Assets."""
+
+    def tabs(url_name: str) -> dict[str, bool]:
+        body = client.get(reverse(f'anthias_app:{url_name}')).content.decode()
+        nav = body[body.index('<nav ') : body.index('</nav>')]
+        found = {}
+        for chunk in nav.split('class="app-tab-link ')[1:]:
+            label = chunk.split('<span>', 1)[1].split('</span>', 1)[0]
+            link = chunk.split('</a>', 1)[0]
+            found[label] = 'aria-current="page"' in link
+        return found
+
+    on_playing = tabs('home')
+    on_assets = tabs('assets')
+    assert list(on_playing)[:2] == ['Playing', 'Assets']
+    assert 'Playlists' not in on_playing
+    assert (on_playing['Playing'], on_playing['Assets']) == (True, False)
+    assert (on_assets['Playing'], on_assets['Assets']) == (False, True)
+    body = client.get(reverse('anthias_app:home')).content.decode()
+    nav = body[body.index('<nav ') : body.index('</nav>')]
+    assert f'href="{reverse("anthias_app:home")}"' in nav
+    assert f'href="{reverse("anthias_app:assets")}"' in nav
+
+
+@pytest.mark.django_db
+def test_playing_page_has_skip_arrows_and_nothing_to_edit(
+    client: Client, asset: Asset
+) -> None:
+    """The Playing tab is read-only. Its only forms are the Previous
+    and Next arrows, which swap the tab's own body; there is no
+    click-to-edit, no drag handle, no tickbox and no remove button.
+    Every change is made on the Assets tab."""
+    lunch = Playlist.objects.create(name='Lunch')
+    PlaylistItem.objects.create(
+        playlist=get_default_playlist(), child_playlist=lunch, position=5
+    )
+    for url_name in ('home', 'playing_partial'):
+        body = client.get(reverse(f'anthias_app:{url_name}')).content.decode()
+        assert body.count('<form') == 2
+        for command in ('previous', 'next'):
+            url = reverse('anthias_app:assets_control', args=[command])
+            form = body.split(f'<form method="post" action="{url}"', 1)[1]
+            form = form.split('</form>', 1)[0]
+            assert f'hx-post="{url}"' in form
+            assert 'hx-target="#playing" hx-swap="outerHTML"' in form
+        assert 'aria-label="Play the previous item"' in body
+        assert 'aria-label="Play the next item"' in body
+        assert 'Lunch' in body
+        for editing in (
+            'inline-edit',
+            'data-drag-handle',
+            'data-select-item',
+            'data-select-asset',
+            'playlist-check',
+            'row-x',
+            'hx-confirm',
+        ):
+            assert editing not in body, editing
+
+
+@pytest.mark.django_db
+def test_playing_poll_runs_every_five_seconds(client: Client) -> None:
+    """The Playing tab's body polls itself and swaps itself whole, so
+    the poll attributes survive every swap. Nothing on it can be
+    mid-edit, so unlike the Assets board the poll is not gated."""
+    body = client.get(reverse('anthias_app:playing_partial')).content.decode()
+    head = body[: body.index('>')]
+    assert body.lstrip().startswith('<div')
+    assert 'id="playing"' in head
+    assert f'hx-get="{reverse("anthias_app:playing_partial")}"' in head
+    assert 'hx-trigger="every 5s, refresh-assets from:body"' in head
+    assert 'hx-swap="outerHTML"' in head
+
+
+@pytest.mark.django_db
+def test_playing_page_says_so_when_nothing_is_enabled(client: Client) -> None:
+    body = client.get(reverse('anthias_app:home')).content.decode()
+    assert 'Nothing is playing' in body
+    assert 'Nothing is enabled yet.' in body
+    assert '<p class="empty-state__title">Nothing is enabled</p>' in body
+    assert _playing_rows(body) == []
+    assert (
+        f'<a class="empty-state__action" href="{reverse("anthias_app:assets")}"'
+        in body
+    )
+
+
+@pytest.mark.django_db
+def test_playing_page_idle_card_when_the_viewer_is_silent(
+    client: Client, asset: Asset
+) -> None:
+    """No answer from the viewer (it is down, or between items): the
+    card says nothing is playing, the sequence is still listed and no
+    row is outlined."""
+    body = client.get(reverse('anthias_app:home')).content.decode()
+    assert 'Nothing is playing' in body
+    assert 'The screen is between items, or the player is starting up.' in body
+    assert 'Nothing is enabled yet.' not in body
+    assert _playing_rows(body) == [('playing-row--asset', asset.name)]
+    assert 'aria-current="true"' not in body
+
+
+@pytest.mark.django_db
+def test_assets_page_exposes_apps_tab_and_store_index(client: Client) -> None:
     """The Add → Apps tab and the store-index <meta> the tab reads must
-    both reach the rendered home page — this is the settings ->
+    both reach the rendered Assets page — this is the settings ->
     helpers.template -> base.html -> _asset_modal wiring end to end."""
     from django.conf import settings as dj_settings
 
-    response = client.get(reverse('anthias_app:home'))
+    response = client.get(reverse('anthias_app:assets'))
     body = response.content.decode()
     assert 'name="anthias-app-store-index"' in body
     # Assert the actual configured index URL reached the page, not a
@@ -84,15 +276,15 @@ def test_home_exposes_apps_tab_and_store_index(client: Client) -> None:
 
 
 @pytest.mark.django_db
-def test_home_exposes_the_upload_chunk_size(client: Client) -> None:
+def test_assets_page_exposes_the_upload_chunk_size(client: Client) -> None:
     """The one link carrying the configured chunk size to the browser:
     settings -> helpers.template -> base.html -> the <meta> tag
-    chunkSizeFromMeta reads. Without it the tag renders empty and every
-    device falls back to the browser's own default, ignoring whatever
-    the operator set."""
+    chunkSizeFromMeta reads, on the page that uploads. Without it the
+    tag renders empty and every device falls back to the browser's own
+    default, ignoring whatever the operator set."""
     from django.conf import settings as dj_settings
 
-    body = client.get(reverse('anthias_app:home')).content.decode()
+    body = client.get(reverse('anthias_app:assets')).content.decode()
 
     assert (
         f'<meta name="anthias-upload-chunk-mb" '
@@ -166,10 +358,11 @@ def test_asset_row_renders_error_pill_when_processing_failed(
 ) -> None:
     """A row whose normalisation task failed (metadata.error_message
     populated, is_processing cleared) renders the warn-coloured
-    "Failed" pill in place of the active toggle. The full error
-    message rides along on the title attribute so the operator can
-    hover for context without a separate modal."""
-    Asset.objects.create(
+    "Failed" pill in place of the Off chip, in its slot and in its
+    library row. The full error message rides along on the title
+    attribute so the operator can hover for context without a
+    separate modal."""
+    failed = Asset.objects.create(
         asset_id='asset-failed',
         name='broken upload',
         uri='/data/anthias_assets/asset-failed.heic',
@@ -183,29 +376,52 @@ def test_asset_row_renders_error_pill_when_processing_failed(
     response = client.get(reverse('anthias_app:assets_table'))
     body = response.content.decode()
     assert response.status_code == 200
-    assert 'error-pill' in body
-    # The hover-tooltip carries the full message verbatim.
-    assert 'UnidentifiedImageError: bad header' in body
-    # The active toggle and the in-progress pill must NOT be rendered
-    # for this row — the error pill replaces them both.
-    assert 'asset-failed' in body
-    # processing-pill belongs to in-flight rows, not failed ones.
-    assert (
-        body.count('processing-pill') == 0
-        or 'asset-failed' not in body.split('processing-pill', 1)[0][-200:]
-    )
+    item = get_default_playlist().items.get(asset=failed)
+    for row in (_slot_row(body, item), _library_row(body, failed)):
+        assert 'class="error-pill"' in row
+        # The hover-tooltip carries the full message verbatim.
+        assert 'title="UnidentifiedImageError: bad header"' in row
+        # The pill replaces the Off chip and the in-progress pill:
+        # one reason at a time, the one the operator has to act on.
+        assert 'chip-button' not in row
+        assert 'processing-pill' not in row
 
 
 @pytest.mark.django_db
 def test_asset_row_no_error_pill_when_metadata_clean(
     client: Client, asset: Asset
 ) -> None:
-    """The vanilla happy-path row (no metadata, not processing) shows
-    the active-toggle, not the error pill."""
+    """The vanilla happy-path asset (no metadata, not processing,
+    enabled) shows no status chip at all in its slot — a chip always
+    means "look at this" — and its library row says where it plays."""
     response = client.get(reverse('anthias_app:assets_table'))
     body = response.content.decode()
     assert 'error-pill' not in body
-    assert 'activity-toggle' in body
+    assert 'processing-pill' not in body
+    slot = _slot_row(body, get_default_playlist().items.get(asset=asset))
+    assert 'schedule-chip' not in slot
+    assert 'is-off' not in slot
+    library = _library_row(body, asset)
+    assert 'title="In Enabled"' in library
+    assert 'Not playing' not in library
+
+
+@pytest.mark.django_db
+def test_processing_asset_shows_the_processing_pill_and_cannot_be_added(
+    client: Client,
+) -> None:
+    """An upload still being normalised: both of its rows say so, and
+    the library row's + is disabled until it is ready."""
+    busy = _webpage('Transcoding', is_processing=True, is_enabled=False)
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    item = get_default_playlist().items.get(asset=busy)
+    library = _library_row(body, busy)
+    for row in (_slot_row(body, item), library):
+        assert 'class="processing-pill"' in row
+        assert 'chip-button' not in row
+    assert 'data-processing="true"' in library
+    add = library.split('class="app-btn app-btn-icon row-add"', 1)[1]
+    assert 'disabled' in add.split('>', 1)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -215,13 +431,35 @@ def test_asset_row_no_error_pill_when_metadata_clean(
 
 
 @pytest.mark.django_db
-def test_page_context_assets_split(asset: Asset) -> None:
-    # asset is enabled + active by fixture.
+def test_page_context_assets_lists_slot_and_library(asset: Asset) -> None:
+    # asset is enabled by fixture, so creating it gave it a slot in
+    # the Default playlist: one row of Enabled, one row of the library.
     ctx = page_context.assets()
-    active_ids = [a.asset_id for a in ctx['active_assets']]
-    inactive_ids = [a.asset_id for a in ctx['inactive_assets']]
-    assert asset.asset_id in active_ids
-    assert asset.asset_id not in inactive_ids
+    assert ctx['default_playlist'] == get_default_playlist()
+    (entry,) = ctx['enabled_entries']
+    assert entry['asset'] == asset
+    assert entry['child'] is None
+    assert entry['item'] == get_default_playlist().items.get(asset=asset)
+    assert ctx['enabled_seconds'] == 10
+    assert ctx['playlist_cards'] == []
+    (row,) = ctx['library']
+    assert row['asset'] == asset
+    assert row['uses'] == [
+        {
+            'label': 'Enabled',
+            'count': 1,
+            'is_enabled_list': True,
+            'plays': True,
+        }
+    ]
+    assert row['use_summary'] == 'Enabled'
+    assert ctx['playlist_options'] == [
+        {
+            'playlist_id': get_default_playlist().playlist_id,
+            'label': 'Enabled',
+            'depth': 0,
+        }
+    ]
 
 
 @pytest.fixture
@@ -242,13 +480,393 @@ def now_playing_reply() -> Any:
     return _install
 
 
+def _slots_of(asset: Asset) -> list[str]:
+    """The occurrence ids of ``asset``'s slots, in play order, exactly
+    as the evaluator hands them to the viewer."""
+    return [
+        occurrence.occurrence_id
+        for occurrence in expand_occurrences()
+        if occurrence.asset.asset_id == asset.asset_id
+    ]
+
+
+def _twice_in_enabled(asset: Asset) -> None:
+    """Enabled becomes [asset, Between, asset]."""
+    _webpage('Between', play_order=1)
+    PlaylistItem.objects.create(
+        playlist=get_default_playlist(), asset=asset, position=2
+    )
+
+
 @pytest.mark.django_db
-def test_now_playing_banner_and_row_highlight(
+def test_now_playing_card_and_exact_slot_highlight(
     client: Client, asset: Asset, now_playing_reply: Any
 ) -> None:
-    """When the viewer reports an on-screen asset, the Schedule
-    partial renders the Now-playing banner (thumb + name) and tags
-    the asset's row with the is-playing highlight class."""
+    """When the viewer reports the slot on screen, the Playing tab
+    renders the Now-playing card (thumb + name) and tags that slot's
+    row, and only that row, with the is-playing highlight class. The
+    asset holds two slots here and the viewer names the second: the
+    first must stay plain."""
+    _twice_in_enabled(asset)
+    _first, second = _slots_of(asset)
+    collector = now_playing_reply(
+        {
+            'current_asset_id': asset.asset_id,
+            'current_occurrence_id': second,
+        }
+    )
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch(
+            'anthias_server.settings.ViewerPublisher.get_instance',
+        ) as publisher,
+    ):
+        response = client.get(reverse('anthias_app:playing_partial'))
+    body = response.content.decode()
+    assert response.status_code == 200
+    assert (
+        f'<span class="now-playing-card__name" title="{asset.name}">'
+        f'{asset.name}</span>'
+    ) in body
+    assert 'now-playing-card__label--idle' not in body
+    assert f'id="now-playing-thumb-{asset.asset_id}-0"' in body
+    assert _playing_rows(body) == [
+        ('playing-row--asset', asset.name),
+        ('playing-row--asset', 'Between'),
+        ('playing-row--asset is-playing', asset.name),
+    ]
+    assert body.count('aria-current="true"') == 1
+    assert body.count('playing-chip--now">Now playing</span>') == 1
+    sent = publisher.return_value.send_to_viewer.call_args[0][0]
+    assert sent.startswith('playback_state&')
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'slot',
+    [{}, {'current_occurrence_id': None}, {'current_occurrence_id': '987654'}],
+    ids=['older-viewer', 'jumped-to', 'slot-since-removed'],
+)
+def test_now_playing_without_a_known_slot_highlights_the_first_one(
+    client: Client, asset: Asset, now_playing_reply: Any, slot: dict[str, Any]
+) -> None:
+    """The viewer names the asset but no slot the page can find: a
+    viewer that predates ``current_occurrence_id``, an asset the
+    operator jumped to (not played from a slot), or a slot removed
+    since. The first slot of that asset is outlined, never none and
+    never both."""
+    _twice_in_enabled(asset)
+    collector = now_playing_reply({'current_asset_id': asset.asset_id, **slot})
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        body = client.get(
+            reverse('anthias_app:playing_partial')
+        ).content.decode()
+    assert _playing_rows(body) == [
+        ('playing-row--asset is-playing', asset.name),
+        ('playing-row--asset', 'Between'),
+        ('playing-row--asset', asset.name),
+    ]
+
+
+@pytest.mark.django_db
+def test_now_playing_fallback_skips_a_slot_that_cannot_play(
+    asset: Asset, now_playing_reply: Any
+) -> None:
+    """With no slot from the viewer, the outlined row is the first
+    slot of the asset that can be the one on screen: a copy inside a
+    playlist that is switched off is passed over."""
+    default = get_default_playlist()
+    outer = Playlist.objects.create(name='Outer')
+    off = Playlist.objects.create(name='Off', is_enabled=False)
+    PlaylistItem.objects.filter(playlist=default, asset=asset).delete()
+    PlaylistItem.objects.create(
+        playlist=default, child_playlist=outer, position=0
+    )
+    PlaylistItem.objects.create(playlist=outer, child_playlist=off, position=0)
+    PlaylistItem.objects.create(playlist=off, asset=asset, position=0)
+    PlaylistItem.objects.create(playlist=default, asset=asset, position=1)
+
+    collector = now_playing_reply({'current_asset_id': asset.asset_id})
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        outer_row, loose = page_context.playing()['sequence']
+    (off_row,) = outer_row['children']
+    (hidden,) = off_row['children']
+    assert (off_row['note'], off_row['dimmed'], hidden['dimmed']) == (
+        'Off',
+        True,
+        True,
+    )
+    assert 'is_playing' not in hidden
+    assert 'is_playing' not in off_row
+    assert 'is_playing' not in outer_row
+    assert loose['is_playing'] is True
+
+
+def _nest_under_enabled(asset: Asset) -> tuple[Playlist, Playlist, str, str]:
+    """Enabled becomes [asset, Outer → Inner → asset]. Returns both
+    playlists and the occurrence ids of the loose and nested slots."""
+    outer = Playlist.objects.create(name='Outer')
+    inner = Playlist.objects.create(name='Inner')
+    PlaylistItem.objects.create(
+        playlist=get_default_playlist(), child_playlist=outer, position=5
+    )
+    PlaylistItem.objects.create(
+        playlist=outer, child_playlist=inner, position=0
+    )
+    PlaylistItem.objects.create(playlist=inner, asset=asset, position=0)
+    loose, nested = _slots_of(asset)
+    assert nested.count('/') == 2
+    return outer, inner, loose, nested
+
+
+@pytest.mark.django_db
+def test_now_playing_highlights_containing_playlists(
+    asset: Asset, now_playing_reply: Any
+) -> None:
+    """The slot on screen is reported with its path, so the Playing
+    tab can outline the playlist rows the asset is playing through
+    (including across nesting) — and nothing off that path: the same
+    asset's loose slot in Enabled stays plain."""
+    outer, inner, _loose, nested = _nest_under_enabled(asset)
+
+    collector = now_playing_reply(
+        {'current_asset_id': asset.asset_id, 'current_occurrence_id': nested}
+    )
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        state = page_context._now_playing()
+        context = page_context.playing()
+    assert state == {
+        'asset': asset,
+        'occurrence_id': nested,
+        'next_occurrence_id': '',
+        'up_next_name': '',
+    }
+    assert context['now_playing'] == asset
+    loose_row, outer_row = context['sequence']
+    (inner_row,) = outer_row['children']
+    (leaf,) = inner_row['children']
+    assert (loose_row['kind'], loose_row['asset']) == ('asset', asset)
+    assert 'is_playing' not in loose_row
+    assert (outer_row['kind'], outer_row['playlist']) == ('playlist', outer)
+    assert (inner_row['kind'], inner_row['playlist']) == ('playlist', inner)
+    assert outer_row['is_playing'] is True
+    assert inner_row['is_playing'] is True
+    assert (leaf['asset'], leaf['is_playing']) == (asset, True)
+
+
+@pytest.mark.django_db
+def test_playing_marks_the_next_slot_and_its_playlists(
+    client: Client, asset: Asset, now_playing_reply: Any
+) -> None:
+    """``next_occurrence_id`` works the same way for the slot that
+    comes next: it and the playlist rows above it carry is_next, and
+    the page prints the Next chip on them, never on the row that is
+    playing."""
+    _outer, _inner, loose, nested = _nest_under_enabled(asset)
+
+    collector = now_playing_reply(
+        {
+            'current_asset_id': asset.asset_id,
+            'current_occurrence_id': loose,
+            'next_asset_id': asset.asset_id,
+            'next_asset_name': asset.name,
+            'next_occurrence_id': nested,
+        }
+    )
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        context = page_context.playing()
+        body = client.get(
+            reverse('anthias_app:playing_partial')
+        ).content.decode()
+    assert context['up_next_name'] == asset.name
+    loose_row, outer_row = context['sequence']
+    (inner_row,) = outer_row['children']
+    (leaf,) = inner_row['children']
+    assert loose_row['is_playing'] is True
+    assert 'is_next' not in loose_row
+    for row in (outer_row, inner_row, leaf):
+        assert row['is_next'] is True
+        assert 'is_playing' not in row
+    assert _playing_rows(body) == [
+        ('playing-row--asset is-playing', asset.name),
+        ('playing-row--playlist is-next', 'Outer'),
+        ('playing-row--playlist is-next', 'Inner'),
+        ('playing-row--asset is-next', asset.name),
+    ]
+    assert body.count('<span class="playing-chip">Next</span>') == 3
+
+
+@pytest.mark.django_db
+def test_viewer_reply_outlines_the_slot_the_scheduler_is_on(
+    asset: Asset, now_playing_reply: Any
+) -> None:
+    """Both ends of the wire, nothing canned: a real Scheduler plays
+    [asset, Between, asset]; at each step the viewer's playback_state
+    reply, as it arrives after JSON, is what the Playing tab reads.
+    The outlined row is the slot the Scheduler is on — the third row,
+    not the first, when the asset comes round the second time — and
+    the Next mark is on the slot it plays after that."""
+    import json as _json
+
+    import anthias_viewer as viewer
+    from anthias_viewer.scheduling import Scheduler
+
+    _twice_in_enabled(asset)
+    scheduler = Scheduler()
+    outlined = []
+    upcoming = []
+    for _ in range(3):
+        scheduler.get_next_asset()
+        with (
+            mock.patch.object(viewer, 'scheduler', scheduler),
+            mock.patch.object(viewer, 'reply_sender') as sender,
+        ):
+            viewer.send_playback_state_to_server('corr')
+        reply = _json.loads(_json.dumps(sender.send.call_args[0][1]))
+        collector = now_playing_reply(reply)
+        with (
+            mock.patch(
+                'anthias_server.settings.ReplyCollector.get_instance',
+                return_value=collector,
+            ),
+            mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+        ):
+            sequence = page_context.playing()['sequence']
+        outlined.append([row.get('is_playing', False) for row in sequence])
+        upcoming.append([row.get('is_next', False) for row in sequence])
+    assert outlined == [
+        [True, False, False],
+        [False, True, False],
+        [False, False, True],
+    ]
+    assert upcoming == [
+        [False, True, False],
+        [False, False, True],
+        [True, False, False],
+    ]
+
+
+@pytest.mark.django_db
+def test_now_playing_drops_the_slot_of_an_asset_that_is_gone(
+    now_playing_reply: Any,
+) -> None:
+    """The viewer can still be showing an asset deleted a moment ago.
+    Nothing is reported as playing then, and its slot id is not kept
+    to outline some other row; what comes next is still passed on."""
+    collector = now_playing_reply(
+        {
+            'current_asset_id': 'deleted-a-moment-ago',
+            'current_occurrence_id': '41',
+            'next_asset_name': 'Big Buck Bunny',
+            'next_occurrence_id': '42',
+        }
+    )
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        state = page_context._now_playing()
+    assert state == {
+        'asset': None,
+        'occurrence_id': '',
+        'next_occurrence_id': '42',
+        'up_next_name': 'Big Buck Bunny',
+    }
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'reply',
+    [None, 'playing', ['a'], {'current_asset_id': 7, 'next_asset_name': 3}],
+    ids=['none', 'string', 'list', 'wrong-types'],
+)
+def test_now_playing_shrugs_off_a_malformed_reply(
+    now_playing_reply: Any, reply: Any
+) -> None:
+    collector = now_playing_reply(reply)
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        state = page_context._now_playing()
+    assert state == {
+        'asset': None,
+        'occurrence_id': '',
+        'next_occurrence_id': '',
+        'up_next_name': '',
+    }
+
+
+@pytest.mark.django_db
+def test_now_playing_timeout_mutes_further_queries(
+    now_playing_reply: Any,
+) -> None:
+    """A viewer that doesn't answer costs one stalled query per mute
+    window, not one per 5 s poll of the Playing tab: after a timeout
+    the helper returns immediately without touching the wire."""
+    from anthias_common.errors import ReplyTimeoutError
+
+    nothing = {
+        'asset': None,
+        'occurrence_id': '',
+        'next_occurrence_id': '',
+        'up_next_name': '',
+    }
+    collector = now_playing_reply(ReplyTimeoutError())
+    with (
+        mock.patch(
+            'anthias_server.settings.ReplyCollector.get_instance',
+            return_value=collector,
+        ),
+        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
+    ):
+        assert page_context._now_playing() == nothing
+        assert page_context._now_playing() == nothing
+    assert collector.recv_json.call_count == 1
+    page_context._now_playing_muted_until = 0.0
+
+
+@pytest.mark.django_db
+def test_assets_board_does_not_ask_the_viewer_what_is_playing(
+    client: Client, asset: Asset, now_playing_reply: Any
+) -> None:
+    """What is on screen is the Playing tab's business. The Assets
+    board is re-rendered by every write and by its own poll, and none
+    of that may wait on the viewer: no playback_state request, no
+    now-playing card."""
     collector = now_playing_reply({'current_asset_id': asset.asset_id})
     with (
         mock.patch(
@@ -259,75 +877,97 @@ def test_now_playing_banner_and_row_highlight(
             'anthias_server.settings.ViewerPublisher.get_instance',
         ) as publisher,
     ):
-        response = client.get(reverse('anthias_app:assets_table'))
-    body = response.content.decode()
-    assert response.status_code == 200
-    assert 'Now playing' in body
-    assert 'is-playing' in body
-    assert (asset.name or '') in body
-    sent = publisher.return_value.send_to_viewer.call_args[0][0]
-    assert sent.startswith('playback_state&')
+        page = client.get(reverse('anthias_app:assets')).content.decode()
+        partial = client.get(
+            reverse('anthias_app:assets_table')
+        ).content.decode()
+    publisher.return_value.send_to_viewer.assert_not_called()
+    collector.recv_json.assert_not_called()
+    for body in (page, partial):
+        assert 'now-playing-card' not in body
+        assert 'is-playing' not in body
 
 
 @pytest.mark.django_db
-def test_now_playing_highlights_containing_playlists(
-    asset: Asset, now_playing_reply: Any
+def test_playing_rows_say_why_a_listed_item_is_not_playing(
+    client: Client, asset: Asset
 ) -> None:
-    """The playing asset's ancestor playlists are reported too, so
-    the Schedule table can highlight the playlist row the asset is
-    playing through (including across nesting)."""
-    from anthias_server.app.models import (
-        Playlist,
-        PlaylistItem,
-        get_default_playlist,
+    """A slot that is listed but will not play right now is dimmed
+    and carries a short reason: its asset was switched off (only an
+    API client leaves that behind), is still processing, or is
+    outside its own hours. Its time is left out of the total."""
+    import json as _json
+
+    today = timezone.localtime().isoweekday()
+    _webpage('Paused', play_order=1, is_enabled=False)
+    _webpage('Transcoding', play_order=2, is_processing=True)
+    _webpage(
+        'Weekend',
+        play_order=3,
+        play_days=_json.dumps([d for d in range(1, 8) if d != today]),
     )
 
-    outer = Playlist.objects.create(name='Outer')
-    inner = Playlist.objects.create(name='Inner')
-    PlaylistItem.objects.create(
-        playlist=get_default_playlist(), child_playlist=outer, position=0
-    )
-    PlaylistItem.objects.create(
-        playlist=outer, child_playlist=inner, position=0
-    )
-    PlaylistItem.objects.create(playlist=inner, asset=asset, position=0)
+    context = page_context.playing()
+    assert [
+        (row['asset'].name, row['note'], row['dimmed'])
+        for row in context['sequence']
+    ] == [
+        (asset.name, '', False),
+        ('Paused', 'Off', True),
+        ('Transcoding', 'Processing', True),
+        ('Weekend', 'Outside its hours', True),
+    ]
+    # Four rows of 10 s each, one of which can play.
+    assert context['sequence_seconds'] == 10
 
-    collector = now_playing_reply({'current_asset_id': asset.asset_id})
-    with (
-        mock.patch(
-            'anthias_server.settings.ReplyCollector.get_instance',
-            return_value=collector,
-        ),
-        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
-    ):
-        now_playing, playlist_ids, _up_next = page_context._now_playing()
-    assert now_playing is not None
-    assert now_playing.asset_id == asset.asset_id
-    assert inner.playlist_id in playlist_ids
-    assert outer.playlist_id in playlist_ids
+    body = client.get(reverse('anthias_app:playing_partial')).content.decode()
+    assert _playing_rows(body) == [
+        ('playing-row--asset', asset.name),
+        ('playing-row--asset is-dimmed', 'Paused'),
+        ('playing-row--asset is-dimmed', 'Transcoding'),
+        ('playing-row--asset is-dimmed', 'Weekend'),
+    ]
+    for note in ('Off', 'Processing', 'Outside its hours'):
+        assert (
+            f'<span class="schedule-chip schedule-chip--disabled">{note}</span>'
+        ) in body
+    assert '<span class="surface__count">4 items · 10s</span>' in body
 
 
 @pytest.mark.django_db
-def test_now_playing_timeout_mutes_further_queries(
-    now_playing_reply: Any,
+def test_playing_sequence_shows_per_slot_time_and_loops(
+    client: Client, asset: Asset
 ) -> None:
-    """A viewer that doesn't answer costs one stalled query per mute
-    window, not one per 5 s table poll: after a timeout the helper
-    returns immediately without touching the wire."""
-    from anthias_common.errors import ReplyTimeoutError
+    """A row's time is the slot's own: its duration override times its
+    loops, with the loop count spelled out."""
+    PlaylistItem.objects.filter(asset=asset).update(duration=7, loops=3)
 
-    collector = now_playing_reply(ReplyTimeoutError())
-    with (
-        mock.patch(
-            'anthias_server.settings.ReplyCollector.get_instance',
-            return_value=collector,
-        ),
-        mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
-    ):
-        assert page_context._now_playing() == (None, set(), '')
-        assert page_context._now_playing() == (None, set(), '')
-    assert collector.recv_json.call_count == 1
-    page_context._now_playing_muted_until = 0.0
+    context = page_context.playing()
+    (row,) = context['sequence']
+    assert (row['seconds'], row['loops']) == (21, 3)
+    assert context['sequence_seconds'] == 21
+
+    body = client.get(reverse('anthias_app:playing_partial')).content.decode()
+    assert '21s <span class="playing-row__loops">(3×)</span>' in body
+
+
+@pytest.mark.django_db
+def test_playing_page_flags_shuffle(client: Client, asset: Asset) -> None:
+    """With shuffle on the listed order is not the played order, and
+    the Sequence header says so."""
+    assert page_context.playing()['shuffle'] is False
+    body = client.get(reverse('anthias_app:playing_partial')).content.decode()
+    assert 'Shuffled' not in body
+
+    with mock.patch.dict(settings, {'shuffle_playlist': True}):
+        assert page_context.playing()['shuffle'] is True
+        body = client.get(
+            reverse('anthias_app:playing_partial')
+        ).content.decode()
+    assert (
+        '<i class="ti ti-arrows-shuffle" aria-hidden="true"></i> Shuffled'
+        in body
+    )
 
 
 @pytest.mark.django_db
@@ -446,8 +1086,8 @@ def _post_camera(client: Client, **data: str) -> Any:
 
 
 @pytest.mark.django_db
-def test_home_exposes_the_camera_tab(client: Client) -> None:
-    body = client.get(reverse('anthias_app:home')).content.decode()
+def test_assets_page_exposes_the_camera_tab(client: Client) -> None:
+    body = client.get(reverse('anthias_app:assets')).content.decode()
     assert 'id="tab-camera"' in body
     assert 'name="camera_uri"' in body
     # One input named "uri" in the modal, so the URL tab's selector
@@ -1312,6 +1952,46 @@ def test_assets_control_dispatches(client: Client, command: str) -> None:
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize('command', ['next', 'previous'])
+def test_assets_control_answers_htmx_with_the_playing_body(
+    client: Client, asset: Asset, command: str
+) -> None:
+    """The arrows live on the Playing tab and target #playing, so an
+    htmx press gets that tab's body back (the now-playing card and the
+    Next legend repaint at once) — not the Assets board. A plain form
+    submit goes back to the Playing page."""
+    url = reverse('anthias_app:assets_control', args=[command])
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer',
+        return_value=None,
+    ) as send:
+        swapped = client.post(url, headers={'HX-Request': 'true'})
+        plain = client.post(url)
+    assert swapped.status_code == 200
+    body = swapped.content.decode()
+    assert body.lstrip().startswith('<div')
+    assert 'id="playing"' in body[: body.index('>')]
+    assert 'id="asset-table"' not in body
+    assert _playing_rows(body) == [('playing-row--asset', asset.name)]
+    assert plain.status_code == 302
+    assert plain['Location'] == reverse('anthias_app:home')
+    assert [call.args[0] for call in send.call_args_list].count(command) == 2
+
+
+@pytest.mark.django_db
+def test_assets_control_ignores_an_unknown_command(client: Client) -> None:
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer',
+        return_value=None,
+    ) as send:
+        response = client.post(
+            reverse('anthias_app:assets_control', args=['rewind'])
+        )
+    assert response.status_code == 302
+    send.assert_not_called()
+
+
+@pytest.mark.django_db
 def test_assets_download_redirects_for_url_mimetype(
     client: Client, asset: Asset
 ) -> None:
@@ -2036,49 +2716,38 @@ def _bulk_ids_csv(assets: list[Asset]) -> str:
 
 
 @pytest.mark.django_db
-def test_assets_bulk_action_disable(
-    client: Client, bulk_assets: list[Asset]
+@pytest.mark.parametrize('action', ['enable', 'disable'])
+def test_assets_bulk_action_no_longer_enables_or_disables(
+    client: Client, bulk_assets: list[Asset], action: str
 ) -> None:
+    """Delete is the only action left here. Enabling in bulk is
+    ``add`` on the items endpoint (each asset gains a slot) and taking
+    slots out is ``remove`` there, so the old actions are refused out
+    loud — an error toast, which also makes the client's success gate
+    keep the selection — and change nothing."""
+    import json as _json
+
+    Asset.objects.filter(pk=bulk_assets[0].pk).update(is_enabled=False)
     with mock.patch(
         'anthias_server.settings.ViewerPublisher.send_to_viewer',
         return_value=None,
-    ):
+    ) as send:
         response = client.post(
             reverse('anthias_app:assets_bulk_action'),
-            data={
-                'action': 'disable',
-                'ids': _bulk_ids_csv(bulk_assets),
-            },
+            data={'action': action, 'ids': _bulk_ids_csv(bulk_assets)},
+            HTTP_HX_REQUEST='true',
         )
-    assert response.status_code in (200, 302)
-    for a in bulk_assets:
-        a.refresh_from_db()
-        assert a.is_enabled is False
-
-
-@pytest.mark.django_db
-def test_assets_bulk_action_enable_only_selected(
-    client: Client, bulk_assets: list[Asset]
-) -> None:
-    """Only the ids in the POST flip — an unselected row is untouched."""
-    for a in bulk_assets:
-        a.is_enabled = False
-        a.save()
-    selected = bulk_assets[:2]
-    with mock.patch(
-        'anthias_server.settings.ViewerPublisher.send_to_viewer',
-        return_value=None,
-    ):
-        client.post(
-            reverse('anthias_app:assets_bulk_action'),
-            data={'action': 'enable', 'ids': _bulk_ids_csv(selected)},
-        )
-    bulk_assets[0].refresh_from_db()
-    bulk_assets[1].refresh_from_db()
-    bulk_assets[2].refresh_from_db()
-    assert bulk_assets[0].is_enabled is True
-    assert bulk_assets[1].is_enabled is True
-    assert bulk_assets[2].is_enabled is False
+    assert _json.loads(response['HX-Trigger'])['toast'] == {
+        'kind': 'error',
+        'message': 'Unknown bulk action',
+    }
+    send.assert_not_called()
+    assert [Asset.objects.get(pk=a.pk).is_enabled for a in bulk_assets] == [
+        False,
+        True,
+        True,
+    ]
+    assert PlaylistItem.objects.filter(asset__isnull=False).count() == 3
 
 
 @pytest.mark.django_db
@@ -2094,6 +2763,51 @@ def test_assets_bulk_action_delete(
             data={'action': 'delete', 'ids': _bulk_ids_csv(bulk_assets)},
         )
     assert Asset.objects.count() == 0
+    # Deleting an asset takes it out of Enabled and every playlist.
+    assert PlaylistItem.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_assets_bulk_action_delete_reports_the_count_and_reloads_once(
+    client: Client, bulk_assets: list[Asset]
+) -> None:
+    """One request, one toast with the number deleted, one viewer
+    reload for the whole batch, and the board partial to swap in. The
+    assets left out of the selection are untouched."""
+    import json as _json
+
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer',
+        return_value=None,
+    ) as send:
+        response = client.post(
+            reverse('anthias_app:assets_bulk_action'),
+            data={
+                'action': 'delete',
+                'ids': _bulk_ids_csv(bulk_assets[:2]),
+            },
+            HTTP_HX_REQUEST='true',
+        )
+        single = client.post(
+            reverse('anthias_app:assets_bulk_action'),
+            data={'action': 'delete', 'ids': bulk_assets[2].asset_id},
+            HTTP_HX_REQUEST='true',
+        )
+    assert _json.loads(response['HX-Trigger'])['toast'] == {
+        'kind': 'success',
+        'message': '2 assets deleted',
+    }
+    assert 'id="asset-table"' in response.content.decode()
+    assert bulk_assets[2].asset_id in response.content.decode()
+    assert _json.loads(single['HX-Trigger'])['toast'] == {
+        'kind': 'success',
+        'message': '1 asset deleted',
+    }
+    assert Asset.objects.count() == 0
+    assert [call.args[0] for call in send.call_args_list] == [
+        'reload',
+        'reload',
+    ]
 
 
 @pytest.mark.django_db
@@ -2139,9 +2853,6 @@ def test_assets_bulk_action_trims_whitespace_in_ids(
     match every row — _bulk_ids strips each segment (Copilot review of
     #3048).
     """
-    for a in bulk_assets:
-        a.is_enabled = False
-        a.save()
     spaced = ', '.join(a.asset_id for a in bulk_assets)
     with mock.patch(
         'anthias_server.settings.ViewerPublisher.send_to_viewer',
@@ -2149,43 +2860,9 @@ def test_assets_bulk_action_trims_whitespace_in_ids(
     ):
         client.post(
             reverse('anthias_app:assets_bulk_action'),
-            data={'action': 'enable', 'ids': spaced},
+            data={'action': 'delete', 'ids': spaced},
         )
-    for a in bulk_assets:
-        a.refresh_from_db()
-        assert a.is_enabled is True
-
-
-@pytest.mark.django_db
-def test_assets_bulk_action_enable_already_enabled_reports_match_count(
-    client: Client, bulk_assets: list[Asset]
-) -> None:
-    """Re-enabling already-enabled assets must report the matched count,
-    not 0 — the count comes from a matched-rows count(), not update()'s
-    changed-rows return, which can be 0 on some backends (Copilot review
-    of #3048). A 0 with no toast would also make the client treat it as
-    success and clear the selection.
-    """
-    import json as _json
-
-    # bulk_assets are created is_enabled=True; enable them again.
-    with mock.patch(
-        'anthias_server.settings.ViewerPublisher.send_to_viewer',
-        return_value=None,
-    ):
-        response = client.post(
-            reverse('anthias_app:assets_bulk_action'),
-            data={
-                'action': 'enable',
-                'ids': _bulk_ids_csv(bulk_assets),
-            },
-            HTTP_HX_REQUEST='true',
-        )
-    trigger = _json.loads(response['HX-Trigger'])
-    assert trigger['toast'] == {
-        'kind': 'success',
-        'message': '3 assets enabled',
-    }
+    assert Asset.objects.count() == 0
 
 
 @pytest.mark.django_db
@@ -2199,14 +2876,19 @@ def test_assets_bulk_action_no_matching_ids_keeps_selection(
     with mock.patch(
         'anthias_server.settings.ViewerPublisher.send_to_viewer',
         return_value=None,
-    ):
+    ) as send:
         response = client.post(
             reverse('anthias_app:assets_bulk_action'),
-            data={'action': 'enable', 'ids': 'no-such-id,also-missing'},
+            data={'action': 'delete', 'ids': 'no-such-id,also-missing'},
             HTTP_HX_REQUEST='true',
         )
     trigger = _json.loads(response['HX-Trigger'])
-    assert trigger['toast']['kind'] == 'info'
+    assert trigger['toast'] == {
+        'kind': 'info',
+        'message': 'No matching assets to delete',
+    }
+    assert Asset.objects.count() == 3
+    send.assert_not_called()
 
 
 @pytest.mark.django_db
@@ -2802,10 +3484,62 @@ def test_asset_ids_filter_emits_json_array(bulk_assets: list[Asset]) -> None:
 def test_asset_table_renders_selection_controls(
     client: Client, bulk_assets: list[Asset]
 ) -> None:
+    """Every row has a tickbox for the bulk bar: a slot is ticked by
+    its PlaylistItem id, a library row by its asset id, and Enabled
+    and All assets each have a select-all box."""
     response = client.get(reverse('anthias_app:assets_table'))
     body = response.content.decode()
-    assert 'js-row-select' in body
-    assert "sectionAllSelected('active')" in body
+    default = get_default_playlist()
+    for a in bulk_assets:
+        item = default.items.get(asset=a)
+        assert f'data-select-item="{item.id}"' in _slot_row(body, item)
+        assert f'data-select-asset="{a.asset_id}"' in _library_row(body, a)
+    assert body.count('data-select-item="') == 3
+    assert body.count('data-select-asset="') == 3
+    assert body.count('data-select-all="enabled"') == 1
+    assert body.count('data-select-all="library"') == 1
+
+
+@pytest.mark.django_db
+def test_empty_board_has_no_select_all_and_points_at_add(
+    client: Client,
+) -> None:
+    """With nothing to tick there is no select-all box; each section
+    says what goes in it and the library offers the Add button."""
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    assert 'data-select-all=' not in body
+    assert 'Nothing is enabled.' in body
+    assert 'No playlists yet.' in body
+    assert '<p class="empty-state__title">No assets yet</p>' in body
+    assert '@click="openAdd()"' in body
+
+
+@pytest.mark.django_db
+def test_bulk_bar_offers_slot_actions_and_library_actions(
+    client: Client, asset: Asset
+) -> None:
+    """The bulk bar has one set of buttons for ticked slots (Remove,
+    Duplicate, Move, Copy) and one for ticked library rows (Add to,
+    Edit, Delete). Enable / Disable are gone: adding and removing
+    slots is how that is done."""
+    body = client.get(reverse('anthias_app:assets')).content.decode()
+    bar = body[body.index('class="bulk-bar"') :]
+    bar = bar[: bar.index('id="bulk-delete-modal-title"')]
+    slots = bar[bar.index('x-show="selectedItems.length"') :]
+    slots, library = slots.split('x-show="selectedIds.length"', 1)
+    for call in (
+        "boardBulk('remove')",
+        "boardBulk('duplicate')",
+        "boardBulk('move', bulkTarget)",
+        "boardBulk('copy', bulkTarget)",
+    ):
+        assert f'@click="{call}"' in slots
+        assert call not in library
+    assert '@click="boardBulk(\'add\', bulkTarget)"' in library
+    assert '@click="openBulkEdit()"' in library
+    assert '@click="bulkDeleteOpen = true"' in library
+    assert 'Enable' not in bar.replace('Enabled', '')
+    assert 'Disable' not in bar
 
 
 @pytest.mark.django_db
@@ -2818,8 +3552,9 @@ def test_bulk_forms_use_global_event_bridge_not_alpine_methods(
     window.bulkSucceeded() gate + a 'bulk-done' window event that Alpine
     handles via @bulk-done.window (Copilot review of #3048).
     """
-    body = client.get(reverse('anthias_app:home')).content.decode()
-    assert 'window.bulkSucceeded(event)' in body
+    body = client.get(reverse('anthias_app:assets')).content.decode()
+    # The bulk delete confirmation and the bulk edit modal.
+    assert body.count('window.bulkSucceeded(event)') == 2
     assert '@bulk-done.window="onBulkDone($event)"' in body
     # The old, broken forms called Alpine methods straight from hx-on.
     assert 'hx-on::after-request="if (isSuccessResponse(' not in body
@@ -2827,25 +3562,42 @@ def test_bulk_forms_use_global_event_bridge_not_alpine_methods(
         'hx-on::after-request="if (event.detail.successful) clearSelection'
         not in body
     )
+    # The delete form is the one bulk action still posted here, and it
+    # sends the ticked library rows.
+    form = body.split(
+        f'hx-post="{reverse("anthias_app:assets_bulk_action")}"', 1
+    )[1].split('</form>', 1)[0]
+    assert '<input type="hidden" name="action" value="delete">' in form
+    assert 'name="ids" :value="selectedIds.join(\',\')"' in form
 
 
 @pytest.mark.django_db
-def test_asset_ids_json_is_html_escaped_in_x_init(
+def test_playlist_targets_json_is_html_escaped_in_x_init(
     client: Client, bulk_assets: list[Asset]
 ) -> None:
-    """Regression for the Copilot review of #3048: the asset_ids JSON
-    is inlined into a double-quoted x-init="…" attribute, so its own
-    double quotes MUST be entity-escaped (Django autoescaping) — a raw
-    `["id"]` would close the attribute early and break the markup.
+    """Regression for the Copilot review of #3048, on the JSON the
+    board inlines today: the lists a slot can go to are written into a
+    double-quoted x-init="…" attribute, so the JSON's own double quotes
+    MUST be entity-escaped (Django autoescaping) — a raw `[{"id"…}]`
+    would close the attribute early and break the markup. A playlist
+    name is operator text, so it is tried with the characters that
+    would do the damage.
     """
+    hostile = Playlist.objects.create(name='Say "hi" <b>')
+    PlaylistItem.objects.create(
+        playlist=get_default_playlist(), child_playlist=hostile, position=9
+    )
     response = client.get(reverse('anthias_app:assets_table'))
     body = response.content.decode()
-    # The ids land entity-escaped inside the syncVisibleIds() call …
-    assert 'syncVisibleIds(' in body
-    assert '&quot;' in body
+    # The targets land entity-escaped inside the syncTargets() call …
+    assert 'x-init="syncTargets([{&quot;playlist_id&quot;:' in body
+    assert (
+        '&quot;label&quot;:&quot;Say \\&quot;hi\\&quot; &lt;b&gt;&quot;'
+    ) in body
     # … and the raw, attribute-breaking form must not appear.
-    assert 'syncVisibleIds([&quot;' in body or 'syncVisibleIds([])' in body
-    assert 'syncVisibleIds(["' not in body
+    assert 'syncTargets([{"' not in body
+    assert 'Say "hi"' not in body
+    assert '<b>' not in body
 
 
 @pytest.mark.django_db
@@ -2867,6 +3619,52 @@ def test_asset_table_partial_via_htmx_header(
     # The HTMX path returns the table partial — not a full page, so the
     # navbar markup should NOT appear; the asset table div should.
     assert 'id="asset-table"' in body or 'asset-table' in body
+
+
+@pytest.mark.django_db
+def test_write_endpoints_fall_back_to_the_assets_page(
+    client: Client, asset: Asset
+) -> None:
+    """Without htmx a write is a plain form post: it redirects to the
+    Assets tab, where the write was made, and the toast rides along as
+    a flash message."""
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer',
+        return_value=None,
+    ):
+        response = client.post(
+            reverse('anthias_app:assets_toggle', args=[asset.asset_id])
+        )
+        page = client.get(response['Location']).content.decode()
+    assert response.status_code == 302
+    assert response['Location'] == reverse('anthias_app:assets')
+    assert 'Asset disabled' in page
+
+
+@pytest.mark.django_db
+def test_asset_table_poll_is_gated_on_idle(client: Client) -> None:
+    """The board is where things are edited, so its background poll
+    only fires while the operator is idle — a swap must not land in
+    the middle of a drag or under a half-typed value."""
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    head = body[: body.index('>')]
+    assert 'id="asset-table"' in head
+    assert f'hx-get="{reverse("anthias_app:assets_table")}"' in head
+    assert (
+        'hx-trigger="every 10s [window.assetBoardIdle()], '
+        'refresh-assets from:body"'
+    ) in head
+    assert 'hx-swap="outerHTML"' in head
+    # Where board.ts posts drags and the library order.
+    assert (
+        f'data-items-url="{reverse("anthias_app:playlist_items_action")}"'
+        in head
+    )
+    assert (
+        'data-library-order-url="'
+        f'{reverse("anthias_app:assets_library_order")}"'
+    ) in head
+    assert f'data-enabled-id="{get_default_playlist().playlist_id}"' in head
 
 
 @pytest.mark.django_db
@@ -6004,23 +6802,49 @@ def _post_edit(client: Client, asset: Any, **data: str) -> Any:
 def test_asset_row_shows_the_address_without_the_login(
     client: Client,
 ) -> None:
-    _remote_asset()
-    body = client.get(reverse('anthias_app:home')).content.decode()
-    assert 'asset-cell-name__address' in body
-    assert 'rtsp://192.0.2.10:554/yard' in body
+    asset = _remote_asset()
+    body = client.get(reverse('anthias_app:assets')).content.decode()
+    row = _library_row(body, asset)
+    assert (
+        '<span class="library-row__address" '
+        'title="rtsp://192.0.2.10:554/yard">rtsp://192.0.2.10:554/yard</span>'
+    ) in row
     # The login appears only in the edit payload, never in the row text.
     assert '>rtsp://viewer:hunter2@' not in body
+    assert 'title="rtsp://viewer:hunter2@' not in body
 
 
 @pytest.mark.django_db
-def test_playlist_row_shows_the_address_and_an_edit_link(
+def test_slot_rows_never_carry_the_login_and_the_library_row_edits(
     client: Client,
 ) -> None:
+    """The address is shown, and changed, on the asset's one library
+    row. Its slots — in Enabled and in a playlist — show the name
+    only, so the camera login is in none of them. ``?edit=<id>`` (the
+    link the old Playlists page used) finds the library row by its
+    asset id and presses its Edit button, so both must be there."""
     asset = _remote_asset()
-    body = client.get(reverse('anthias_app:playlists')).content.decode()
-    assert 'rtsp://192.0.2.10:554/yard' in body
-    assert 'hunter2' not in body
-    assert f'?edit={asset.asset_id}' in body
+    playlist = Playlist.objects.create(name='Cameras')
+    PlaylistItem.objects.create(
+        playlist=get_default_playlist(), child_playlist=playlist, position=3
+    )
+    nested = PlaylistItem.objects.create(
+        playlist=playlist, asset=asset, position=0
+    )
+    loose = get_default_playlist().items.get(asset=asset)
+
+    body = client.get(reverse('anthias_app:assets')).content.decode()
+    for item in (loose, nested):
+        slot = _slot_row(body, item)
+        assert 'Yard' in slot
+        assert 'hunter2' not in slot
+        assert '192.0.2.10' not in slot
+    row = _library_row(body, asset)
+    assert 'class="playlist-row library-row"' in row
+    assert 'rtsp://192.0.2.10:554/yard' in row
+    edit = row.split('title="Edit"', 1)[1].split('</button>', 1)[0]
+    assert "@click='openEdit({" in edit
+    assert f'"asset_id":"{asset.asset_id}"' in edit
 
 
 @pytest.mark.django_db
@@ -6140,14 +6964,24 @@ def test_snapshot_never_runs_for_anything_but_a_stream(
 
 
 @pytest.mark.django_db
-def test_stream_preview_uses_stills_and_playlist_rows_link_to_it(
+def test_stream_preview_uses_stills_and_the_library_row_opens_it(
     client: Client,
 ) -> None:
+    """A stream is previewed as refreshing stills, in the preview
+    dialog on the Assets page. ``?preview=<id>`` (the link the old
+    Playlists page used) presses the library row's Preview button, so
+    the row carries one with the asset in it."""
     asset = _remote_asset()
-    home = client.get(reverse('anthias_app:home')).content.decode()
-    assert '/snapshot/?t=${tick}' in home
-    playlists = client.get(reverse('anthias_app:playlists')).content.decode()
-    assert f'?preview={asset.asset_id}' in playlists
+    body = client.get(reverse('anthias_app:assets')).content.decode()
+    assert '/snapshot/?t=${tick}' in body
+    row = _library_row(body, asset)
+    preview = row.split('title="Preview"', 1)[1].split('</button>', 1)[0]
+    assert "@click='openPreview({" in preview
+    assert f'"asset_id":"{asset.asset_id}"' in preview
+    # The Playing tab has no dialogs at all.
+    playing = client.get(reverse('anthias_app:home')).content.decode()
+    assert '/snapshot/' not in playing
+    assert 'openPreview' not in playing
 
 
 # --- Row thumbnails, inline editors, Next legend -----------------------
@@ -6174,6 +7008,163 @@ def test_rows_carry_inline_editors(client: Client, asset: Asset) -> None:
     assert f'/assets/{asset.asset_id}/inline/' in body
     assert 'name="duration"' in body
     assert 'name="loops"' in body
+
+
+@pytest.mark.django_db
+def test_slot_editors_post_to_the_slot_and_library_editors_to_the_asset(
+    client: Client, asset: Asset
+) -> None:
+    """Duration and loops in a slot row belong to that slot; in the
+    library row they are the asset's own, and only there is the name
+    editable (it is shared by every slot)."""
+    item = get_default_playlist().items.get(asset=asset)
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    slot = _slot_row(body, item)
+    item_url = reverse(
+        'anthias_app:playlist_item_update',
+        args=[item.playlist_id, item.id],
+    )
+    assert slot.count(f'hx-post="{item_url}"') == 2
+    assert 'name="duration"' in slot
+    assert 'name="loops"' in slot
+    assert 'name="name"' not in slot
+    assert '/inline/' not in slot
+    library = _library_row(body, asset)
+    inline_url = reverse(
+        'anthias_app:assets_inline_update', args=[asset.asset_id]
+    )
+    assert library.count(f'hx-post="{inline_url}"') == 3
+    for field in ('name', 'duration', 'loops'):
+        assert f'name="{field}"' in library
+
+
+@pytest.mark.django_db
+def test_slot_row_marks_an_overridden_time(
+    client: Client, asset: Asset
+) -> None:
+    item = get_default_playlist().items.get(asset=asset)
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    assert 'is-overridden' not in _slot_row(body, item)
+
+    PlaylistItem.objects.filter(pk=item.pk).update(duration=42)
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    slot = _slot_row(body, item)
+    assert slot.count('class="playlist-items__timing is-overridden"') == 1
+    assert 'aria-label="Seconds this slot plays: 42s, click to edit"' in slot
+    # The library row still shows the asset's own time.
+    assert (
+        'aria-label="Seconds on screen: 10s, click to edit"'
+        in _library_row(body, asset)
+    )
+
+
+@pytest.mark.django_db
+def test_slot_x_removes_the_slot_and_library_x_asks_before_deleting(
+    client: Client, asset: Asset
+) -> None:
+    """The same x means two things, so each says which. On a slot it
+    posts straight to the remove endpoint for that slot (the file is
+    kept). On a library row it posts nothing: it opens the delete
+    confirmation, handing it the name and where the asset is used."""
+    default = get_default_playlist()
+    item = default.items.get(asset=asset)
+    body = client.get(reverse('anthias_app:assets')).content.decode()
+
+    slot = _slot_row(body, item)
+    remove_url = reverse(
+        'anthias_app:playlist_remove_item', args=[default.playlist_id, item.id]
+    )
+    assert f'hx-post="{remove_url}"' in slot
+    assert 'title="Remove from Enabled. The file is kept."' in slot
+    assert 'openDelete' not in slot
+
+    library = _library_row(body, asset)
+    delete = library.split('title="Delete this asset"', 1)[1]
+    delete = delete.split('</button>', 1)[0]
+    assert '@click="openDelete(' in delete
+    assert f"openDelete('{asset.asset_id}', 'Test asset', 'Enabled')" in delete
+    assert '/remove/' not in library
+    assert '/delete/' not in library
+    # The confirmation itself: it names the uses, and only its own
+    # Delete button reaches the delete endpoint.
+    assert '<strong x-text="pendingDeleteUses"></strong>' in body
+    assert 'x-show="pendingDeleteUses"' in body
+    assert ':action="`/assets/${pendingDeleteId}/delete/`"' in body
+
+
+@pytest.mark.django_db
+def test_library_row_passes_every_use_to_the_delete_confirmation(
+    client: Client, asset: Asset
+) -> None:
+    """Enabled first, then the playlists by name, each with a count
+    when the asset is in it more than once. An asset used nowhere
+    passes an empty list, and is the one case where the confirmation
+    has nothing to warn about."""
+    default = get_default_playlist()
+    unused = _webpage('Spare')
+    PlaylistItem.objects.filter(asset=unused).delete()
+    for name in ('Lunch', 'Breakfast'):
+        playlist = Playlist.objects.create(name=name)
+        PlaylistItem.objects.create(
+            playlist=default, child_playlist=playlist, position=9
+        )
+        PlaylistItem.objects.create(playlist=playlist, asset=asset, position=0)
+    PlaylistItem.objects.create(playlist=default, asset=asset, position=8)
+
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    used = _library_row(body, asset)
+    assert (
+        f"openDelete('{asset.asset_id}', 'Test asset', "
+        "'Enabled ×2, Breakfast, Lunch')"
+    ) in used
+    assert 'title="In Enabled, 2 times"' in used
+    assert 'title="In the playlist Breakfast"' in used
+    assert 'is-unused' not in used
+    spare = _library_row(body, unused)
+    assert f"openDelete('{unused.asset_id}', 'Spare', '')" in spare
+    assert 'class="playlist-row library-row is-unused"' in spare
+    assert (
+        '<span class="schedule-chip schedule-chip--disabled" '
+        'title="Not in Enabled and not in any playlist">Not playing</span>'
+    ) in spare
+
+
+@pytest.mark.django_db
+def test_delete_button_escapes_a_name_with_quotes(client: Client) -> None:
+    """The name is written into a JS string inside a double-quoted
+    attribute. A quote of either kind in it must not end the string
+    or the attribute."""
+    tricky = _webpage('Joe\'s "big" <day>')
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    row = _library_row(body, tricky)
+    assert (
+        f"openDelete('{tricky.asset_id}', "
+        "'Joe\\u0027s \\u0022big\\u0022 \\u003Cday\\u003E', 'Enabled')"
+    ) in row
+    assert '<day>' not in body
+
+
+@pytest.mark.django_db
+def test_library_row_plus_adds_the_asset_to_enabled(
+    client: Client, asset: Asset
+) -> None:
+    """Enabling is one press: the + on a library row posts ``add`` for
+    that asset with Enabled as the target."""
+    default = get_default_playlist()
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    row = _library_row(body, asset)
+    form = row.split(
+        f'hx-post="{reverse("anthias_app:playlist_items_action")}"', 1
+    )[1].split('</form>', 1)[0]
+    assert 'hx-target="#asset-table" hx-swap="outerHTML"' in form
+    assert '<input type="hidden" name="action" value="add">' in form
+    assert f'<input type="hidden" name="ids" value="{asset.asset_id}">' in form
+    assert (
+        '<input type="hidden" name="target_playlist_id" '
+        f'value="{default.playlist_id}">'
+    ) in form
+    assert 'title="Add to Enabled (once more)"' in form
+    assert 'disabled' not in form
 
 
 @pytest.mark.django_db
@@ -6205,9 +7196,10 @@ def test_inline_editor_toggles_with_hidden_not_x_show(
 def test_up_next_legend_sits_under_the_now_playing_title(
     client: Client, asset: Asset, now_playing_reply: Any
 ) -> None:
-    """The legend renders inside the now-playing banner, after the
-    current asset's title, on the full page and on every table
-    partial alike — no out-of-band copy anywhere."""
+    """The legend renders inside the now-playing card, after the
+    current asset's title, on the full Playing page, on its poll
+    partial and in the answer to a Next press alike — no out-of-band
+    copy anywhere."""
     collector = now_playing_reply(
         {
             'current_asset_id': asset.asset_id,
@@ -6224,9 +7216,14 @@ def test_up_next_legend_sits_under_the_now_playing_title(
     ):
         page = client.get(reverse('anthias_app:home')).content.decode()
         partial = client.get(
-            reverse('anthias_app:assets_table'), headers={'HX-Request': 'true'}
+            reverse('anthias_app:playing_partial'),
+            headers={'HX-Request': 'true'},
         ).content.decode()
-    for body in (page, partial):
+        skipped = client.post(
+            reverse('anthias_app:assets_control', args=['next']),
+            headers={'HX-Request': 'true'},
+        ).content.decode()
+    for body in (page, partial, skipped):
         assert body.count('id="up-next-legend"') == 1
         assert 'hx-swap-oob' not in body
         assert 'Big Buck Bunny' in body
@@ -6253,10 +7250,5 @@ def test_up_next_legend_absent_when_viewer_has_no_next(
         mock.patch('anthias_server.settings.ViewerPublisher.get_instance'),
     ):
         page = client.get(reverse('anthias_app:home')).content.decode()
+    assert 'now-playing-card__name' in page
     assert 'id="up-next-legend"' not in page
-
-
-@pytest.mark.django_db
-def test_home_poll_is_gated_on_idle(client: Client) -> None:
-    body = client.get(reverse('anthias_app:assets_table')).content.decode()
-    assert 'every 5s [window.homeTableIdle()]' in body

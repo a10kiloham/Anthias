@@ -1,0 +1,35 @@
+{% load asset_filters %}
+{% comment %} The chips that say why a row is not simply playing.
+   Nothing is printed for the ordinary case, so a chip always means
+   "look at this". Expects `asset`. {% endcomment %}
+{% if asset.is_processing %}
+<span class="processing-pill"><i class="ti ti-refresh" aria-hidden="true"></i>Processing</span>
+{% elif asset.metadata.error_message %}
+{% comment %} Processing failed (the celery task wrote
+   metadata.error_message). The pill is a button: it opens the Edit
+   dialog, which shows the whole message and any ffmpeg recipe. {% endcomment %}
+<button type="button" class="error-pill"
+        title="{{ asset.metadata.error_message }}"
+        aria-label="Processing failed: {{ asset.metadata.error_message }} — click to view details"
+        @click='openEdit({{ asset|to_json }})'>
+  <i class="ti ti-alert-triangle" aria-hidden="true"></i>Failed
+</button>
+{% elif slotted and not asset.is_enabled %}
+{% comment %} Only an API client can leave an asset switched off while
+   it still holds a slot. One click switches it back on. {% endcomment %}
+<form method="post" action="{% url 'anthias_app:assets_toggle' asset_id=asset.asset_id %}"
+      hx-post="{% url 'anthias_app:assets_toggle' asset_id=asset.asset_id %}"
+      hx-target="#asset-table" hx-swap="outerHTML" class="inline m-0">
+  {% csrf_token %}
+  <button type="submit" class="schedule-chip schedule-chip--disabled chip-button"
+          title="Switched off from outside this page, so it is skipped. Click to switch it back on.">
+    <i class="ti ti-player-pause" aria-hidden="true"></i> Off
+  </button>
+</form>
+{% elif slotted %}
+{% with st=asset|playback_status %}{% if st.kind == 'scheduled' %}
+<span class="schedule-chip schedule-chip--time" title="Outside its weekday / time window right now">
+  <i class="ti ti-clock-pause" aria-hidden="true"></i> Off-window now
+</span>
+{% endif %}{% endwith %}
+{% endif %}

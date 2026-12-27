@@ -1,0 +1,50 @@
+{% load asset_filters %}
+{% comment %} A playlist as one row of Enabled. It is a reference: the
+   name opens the playlist's card under Playlists, where its content
+   is edited. Expects `entry` = {item, child} with child a node from
+   page_context._Forest.node(). The x takes the playlist out of
+   Enabled and keeps it. {% endcomment %}
+{% with playlist=entry.child.playlist %}
+<li class="playlist-row slot-row playlist-ref"
+    data-item-id="{{ entry.item.id }}" data-kind="playlist" data-playlist="{{ playlist.playlist_id }}">
+  <div class="playlist-row__line">
+    <button type="button" class="drag-handle" data-drag-handle
+            title="Drag to move. Arrow keys reorder."
+            aria-label="Move playlist {{ playlist.name }}: drag, or press the up or down arrow">
+      <i class="ti ti-grip-vertical" aria-hidden="true"></i>
+    </button>
+    <input type="checkbox" class="app-check-input playlist-check" data-select-item="{{ entry.item.id }}"
+           aria-label="Select playlist {{ playlist.name }}">
+    <span class="asset-thumb asset-thumb--playlist"><i class="ti ti-playlist" aria-hidden="true"></i></span>
+    <span class="playlist-row__name">
+      <a class="playlist-row__title playlist-ref__link" href="#playlist-{{ playlist.playlist_id }}"
+         data-open-playlist="{{ playlist.playlist_id }}"
+         title="Show what is in this playlist">{{ playlist.name }}</a>
+      <span class="schedule-chip schedule-chip--all">Playlist · {{ entry.child.entries|length }} item{{ entry.child.entries|length|pluralize }}</span>
+      {% if not playlist.repeat %}
+      <span class="schedule-chip schedule-chip--time" title="Plays its content once per schedule window"><i class="ti ti-repeat-off" aria-hidden="true"></i> Play once</span>
+      {% endif %}
+      {% with st=playlist|playback_status %}{% if st.kind == 'scheduled' %}
+      <span class="schedule-chip schedule-chip--time" title="Outside its weekday / time window right now"><i class="ti ti-clock-pause" aria-hidden="true"></i> Off-window now</span>
+      {% endif %}{% endwith %}
+    </span>
+    <span class="playlist-row__timing">
+      <span class="playlist-items__timing playlist-items__timing--plain" title="How long one pass of this playlist takes">{{ entry.child.total_seconds|humanize_duration }}</span>
+      <span class="playlist-items__timing playlist-items__timing--plain" aria-hidden="true"></span>
+    </span>
+    <span class="playlist-items__actions">
+      <form method="post" class="inline m-0"
+            action="{% url 'anthias_app:playlist_remove_item' entry.item.playlist_id entry.item.id %}"
+            hx-post="{% url 'anthias_app:playlist_remove_item' entry.item.playlist_id entry.item.id %}"
+            hx-target="#asset-table" hx-swap="outerHTML">
+        {% csrf_token %}
+        <button type="submit" class="app-btn app-btn-icon row-x"
+                title="Take out of Enabled. The playlist is kept under Playlists."
+                aria-label="Take playlist {{ playlist.name }} out of Enabled">
+          <i class="ti ti-x" aria-hidden="true"></i>
+        </button>
+      </form>
+    </span>
+  </div>
+</li>
+{% endwith %}

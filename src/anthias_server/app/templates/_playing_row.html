@@ -1,0 +1,43 @@
+{% load asset_filters %}
+{% comment %} One read-only row of the Playing tab's sequence. `row`
+   comes from page_context.playing(): kind 'asset' or 'playlist',
+   is_playing / is_next, an optional `note` for a row that will not
+   play right now, and for a playlist its `children` (same shape),
+   which this template prints by including itself. {% endcomment %}
+<li class="playing-row playing-row--{{ row.kind }}{% if row.is_playing %} is-playing{% endif %}{% if row.is_next %} is-next{% endif %}{% if row.dimmed %} is-dimmed{% endif %}"
+    {% if row.kind == 'playlist' %}x-data="playingRow('{{ row.item.id }}')"{% endif %}
+    {% if row.is_playing %}aria-current="true"{% endif %}>
+  {% if row.kind == 'playlist' %}
+  <button type="button" class="playing-row__line playing-row__line--toggle" @click="open = !open"
+          :aria-expanded="open ? 'true' : 'false'"
+          title="Show or hide what is in this playlist">
+    <i class="ti ti-chevron-right playing-row__caret" :class="open && 'is-open'" aria-hidden="true"></i>
+    <span class="asset-thumb asset-thumb--playlist"><i class="ti ti-playlist" aria-hidden="true"></i></span>
+    <span class="playing-row__name">
+      <span class="playing-row__title">{{ row.playlist.name }}</span>
+      <span class="playing-row__meta">Playlist · {{ row.count }} item{{ row.count|pluralize }}</span>
+    </span>
+    {% if row.is_playing %}<span class="playing-chip playing-chip--now">Playing</span>{% elif row.is_next %}<span class="playing-chip">Next</span>{% endif %}
+    {% if row.note %}<span class="schedule-chip schedule-chip--disabled">{{ row.note }}</span>{% endif %}
+    <span class="playing-row__time">{{ row.seconds|humanize_duration }}</span>
+  </button>
+  <ol class="playing-list playing-list--nested" x-show="open" x-cloak>
+    {% for child in row.children %}
+    {% include "_playing_row.html" with row=child %}
+    {% empty %}
+    <li class="playing-row playing-row--empty">This playlist is empty.</li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <div class="playing-row__line">
+    <span class="playing-row__caret" aria-hidden="true"></span>
+    {% include "_asset_thumb.html" with asset=row.asset %}
+    <span class="playing-row__name">
+      <span class="playing-row__title">{{ row.asset.name|default:row.asset.uri }}</span>
+    </span>
+    {% if row.is_playing %}<span class="playing-chip playing-chip--now">Now playing</span>{% elif row.is_next %}<span class="playing-chip">Next</span>{% endif %}
+    {% if row.note %}<span class="schedule-chip schedule-chip--disabled">{{ row.note }}</span>{% endif %}
+    <span class="playing-row__time">{{ row.seconds|humanize_duration }}{% if row.loops > 1 %} <span class="playing-row__loops">({{ row.loops }}×)</span>{% endif %}</span>
+  </div>
+  {% endif %}
+</li>

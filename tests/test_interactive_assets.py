@@ -522,12 +522,20 @@ def test_failed_idle_reset_waits_and_accepts_skip(duration: float) -> None:
 def test_asset_list_marks_interactive_pages(
     client: Client, web_asset: Asset
 ) -> None:
-    page = client.get(reverse('anthias_app:home'))
+    page = client.get(reverse('anthias_app:assets'))
     assert 'ti-hand-finger' not in page.content.decode()
     web_asset.metadata = {'interactive': True}
     web_asset.save()
-    page = client.get(reverse('anthias_app:home'))
-    assert 'ti-hand-finger' in page.content.decode()
+    body = client.get(reverse('anthias_app:assets')).content.decode()
+    # The Touch chip is on the asset's row under All assets, once: its
+    # slot in Enabled shows the name only.
+    at = body.index(
+        f'data-asset-id="{web_asset.asset_id}" data-kind="library"'
+    )
+    row = body[at : body.index('</li>', at)]
+    assert 'class="ti ti-hand-finger"' in row
+    assert '<span>Touch</span>' in row
+    assert body.count('ti-hand-finger') == 1
 
 
 def test_is_interactive_asset_filter_is_strict() -> None:

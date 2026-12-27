@@ -146,7 +146,7 @@ docker compose exec anthias-server python manage.py createsuperuser
 - Exclude comments in generated code
 
 ### TypeScript
-- The UI is server-rendered Django templates driven by Alpine.js + htmx; TypeScript is thin page bundles (`home.ts`, `apps.ts`, `splash.ts`, `vendor.ts`) under `src/anthias_server/app/static/src/`, built by bun. There is no React/Redux SPA.
+- The UI is server-rendered Django templates driven by Alpine.js + htmx; TypeScript is thin page bundles (`home.ts` for the Assets tab, with its tables in `board.ts`; `playing.ts` for the Playing tab; `apps.ts`, `splash.ts`, `vendor.ts`) under `src/anthias_server/app/static/src/`, built by bun. There is no React/Redux SPA.
 - No `any` or `unknown` types
 - Import order: built-in → third-party → local (alphabetically sorted, blank line between groups)
 - Use `rem` instead of `px` in SCSS

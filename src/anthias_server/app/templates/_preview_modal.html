@@ -77,6 +77,15 @@
       <p class="muted-label m-0 mr-auto" x-show="previewAsset && previewAsset.mimetype === 'streaming'">
         A still picture, refreshed every few seconds. The screen itself plays the live stream.
       </p>
+      {% comment %} The file itself, for an upload. The rows on the
+         Assets tab no longer carry a download button of their own. {% endcomment %}
+      <a
+        x-show="previewAsset && (previewAsset.mimetype === 'image' || previewAsset.mimetype === 'video')"
+        :href="previewAsset ? `/assets/${previewAsset.asset_id}/download/` : '#'"
+        class="app-btn app-btn-link preview-download"
+      >
+        <i class="ti ti-download"></i><span>Download</span>
+      </a>
       <a
         x-show="previewAsset && previewAsset.mimetype !== 'streaming'"
         :href="!previewAsset ? '#' : (previewAsset.mimetype === 'webpage' || previewAsset.mimetype === 'streaming') ? previewAsset.uri : `/assets/${previewAsset.asset_id}/preview`"

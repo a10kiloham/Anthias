@@ -884,8 +884,10 @@ def send_playback_state_to_server(correlation_id: str | None) -> None:
             correlation_id,
             {
                 'current_asset_id': None,
+                'current_occurrence_id': None,
                 'next_asset_id': None,
                 'next_asset_name': None,
+                'next_occurrence_id': None,
             },
         )
         return
@@ -895,8 +897,15 @@ def send_playback_state_to_server(correlation_id: str | None) -> None:
         correlation_id,
         {
             'current_asset_id': scheduler.current_asset_id,
+            # The slot, not just the asset: the same asset can be in
+            # the sequence more than once, and the Playing tab outlines
+            # the one that is on screen.
+            'current_occurrence_id': getattr(
+                scheduler, 'current_occurrence_id', None
+            ),
             'next_asset_id': next_asset.get('asset_id'),
             'next_asset_name': next_asset.get('name'),
+            'next_occurrence_id': next_asset.get('occurrence_id'),
         },
     )
 

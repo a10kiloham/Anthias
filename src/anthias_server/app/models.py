@@ -576,6 +576,11 @@ class Asset(PlayWindowMixin):
     # the same transaction. A column (not a ``metadata`` key) so the
     # database itself enforces "only one".
     touch_home = models.BooleanField(default=False)
+    # Where the asset sits in the Assets page's "All assets" table.
+    # Purely a library ordering: it has no bearing on playback and is
+    # not part of any API payload. Lower sorts first; a new asset takes
+    # the lowest value so an upload shows at the top.
+    library_order = models.IntegerField(default=0)
 
     class Meta:
         db_table = 'assets'
@@ -599,6 +604,18 @@ class Asset(PlayWindowMixin):
             update_fields = kwargs.get('update_fields')
             if update_fields is not None:
                 kwargs['update_fields'] = {*update_fields, 'touch_home'}
+        # Is this save switching the asset on? Read what is stored
+        # before it is overwritten; the post_save hook below needs it
+        # (see _append_asset_to_default_playlist) and an instance does
+        # not remember what it was loaded with.
+        update_fields = kwargs.get('update_fields')
+        writes_enabled = update_fields is None or 'is_enabled' in update_fields
+        self._switched_on = bool(
+            self.is_enabled
+            and writes_enabled
+            and not self._state.adding
+            and Asset.objects.filter(pk=self.pk, is_enabled=False).exists()
+        )
         super().save(*args, **kwargs)
 
     def is_active(self, now: datetime | None = None) -> bool:
@@ -914,6 +931,19 @@ def mirror_play_order_to_default_playlist() -> None:
         for index, item in enumerate(items)
         if item.asset is not None
     ]
+    # Already in step: each asset's first slot follows play_order. Say
+    # so and stop, because the sort below keys on play_order alone and
+    # an asset holds one play_order however many slots it has - it
+    # would pull an asset's second slot up beside its first and undo
+    # an order the operator set on the Assets page.
+    first_orders: list[int] = []
+    seen_assets: set[str] = set()
+    for _, item in listed:
+        if item.asset is not None and item.asset.asset_id not in seen_assets:
+            seen_assets.add(item.asset.asset_id)
+            first_orders.append(item.asset.play_order)
+    if first_orders == sorted(first_orders):
+        return
     slots = [item.position for _, item in listed]
     listed.sort(
         key=lambda pair: (
@@ -933,33 +963,61 @@ def mirror_play_order_to_default_playlist() -> None:
 def _append_asset_to_default_playlist(
     sender: object, instance: Asset, created: bool, **kwargs: object
 ) -> None:
-    """post_save hook: a brand-new asset with no playlist membership
-    lands in the Default playlist at its ``play_order``.
+    """post_save hook: an asset with no playlist membership lands in
+    the Default playlist, when it is created and when it is switched
+    on.
 
     A signal rather than per-call-site plumbing because asset creation
     is scattered across the v1/v1.1/v1.2/v2 APIs, the HTML add form,
     app installs, sample-asset seeding, duplication and the content
-    importers — and a single missed site would strand an asset outside
+    importers - and a single missed site would strand an asset outside
     every playlist, where it silently never plays (feasibility doc,
-    risk 4). The item's position seeds from ``play_order`` (ties break
-    by item id, i.e. creation order) so legacy creators that place a
-    row via play_order keep working; the mirror helper above keeps the
-    two in step on every subsequent reorder. Callers that DO target a
-    specific playlist create their ``PlaylistItem`` explicitly and are
-    skipped here only if they did so inside ``Asset.save()``; created
-    rows can simply be moved afterwards.
+    risk 4). A new asset's slot seeds its position from ``play_order``
+    (ties break by item id, i.e. creation order) so legacy creators
+    that place a row via play_order keep working; the mirror helper
+    above keeps the two in step on every subsequent reorder.
+
+    The second case is new with the Assets page: there, taking an
+    asset's last slot away is how the operator disables it, which
+    leaves a disabled asset with no slot. An API client that then sets
+    ``is_enabled`` expects it to play, so that save gives it a slot at
+    the end (the mirror then moves it to its ``play_order``). Only a
+    False -> True switch does this: saving an asset the operator took
+    off screen, to rename it or to store a thumbnail stamp, never puts
+    it back.
     """
     del sender, kwargs
-    if created and not PlaylistItem.objects.filter(asset=instance).exists():
+    if created:
+        # Newest first in the library, so an upload shows where the
+        # operator is looking.
+        lowest = (
+            Asset.objects.exclude(pk=instance.pk)
+            .order_by('library_order')
+            .values_list('library_order', flat=True)
+            .first()
+        )
+        if lowest is not None:
+            instance.library_order = lowest - 1
+            Asset.objects.filter(pk=instance.pk).update(
+                library_order=instance.library_order
+            )
+    switched_on = getattr(instance, '_switched_on', False)
+    if (created or switched_on) and not PlaylistItem.objects.filter(
+        asset=instance
+    ).exists():
+        default = get_default_playlist()
+        if created:
+            position = instance.play_order or 0
+        else:
+            last = default.items.order_by('-position').first()
+            position = last.position + 1 if last else 0
         PlaylistItem.objects.create(
-            playlist=get_default_playlist(),
-            asset=instance,
-            position=instance.play_order or 0,
+            playlist=default, asset=instance, position=position
         )
     # Any save can carry a play_order edit (Django admin, the v1/v1.1
     # update serializers write instance.play_order and call save()
     # directly, without going through save_active_assets_ordering), so
-    # re-sync unconditionally — the mirror is a no-op when order
+    # re-sync unconditionally - the mirror is a no-op when order
     # already matches, and playlist evaluation must never read a stale
     # position after a legacy write.
     mirror_play_order_to_default_playlist()

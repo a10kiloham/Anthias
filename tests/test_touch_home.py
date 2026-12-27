@@ -199,8 +199,20 @@ def test_edit_form_sets_touch_home() -> None:
             reverse('anthias_app:assets_update', args=[b.asset_id]), data
         )
     assert _homes() == ['b']
-    body = Client().get(reverse('anthias_app:home')).content.decode()
-    assert 'Touch home' in body
+    body = Client().get(reverse('anthias_app:assets')).content.decode()
+
+    def library_row(asset: Asset) -> str:
+        at = body.index(
+            f'data-asset-id="{asset.asset_id}" data-kind="library"'
+        )
+        return body[at : body.index('</li>', at)]
+
+    # The chip is on the new home's row under All assets, and the
+    # asset that lost the role no longer carries it.
+    assert '<span>Touch home</span>' in library_row(b)
+    assert '<span>Touch</span>' in library_row(a)
+    assert 'Touch home' not in library_row(a)
+    assert body.count('<span>Touch home</span>') == 1
 
 
 @pytest.mark.django_db

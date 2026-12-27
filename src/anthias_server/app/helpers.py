@@ -309,7 +309,7 @@ def _sync_play_order_from_default() -> None:
     """Make ``Asset.play_order`` follow the Default playlist's item
     order. The mirror in ``models`` re-sorts Default's asset items by
     ``play_order`` on every asset save, so an order set on the
-    Playlists page has to be written back or the next save undoes it.
+    Assets page has to be written back or the next save undoes it.
     ``update()`` on purpose: no signals, no re-entry into the mirror.
     """
     seen: set[str] = set()
@@ -393,7 +393,13 @@ def place_playlist_items(
     with transaction.atomic():
         if copy:
             placed = [
-                PlaylistItem(playlist=target, asset=item.asset, position=0)
+                PlaylistItem(
+                    playlist=target,
+                    asset=item.asset,
+                    position=0,
+                    duration=item.duration,
+                    loops=item.loops,
+                )
                 for item in accepted
             ]
             for new_item in placed:
@@ -406,6 +412,16 @@ def place_playlist_items(
             PlaylistItem.objects.filter(id__in=moving).update(playlist=target)
             for item in placed:
                 item.playlist = target
+            # A playlist dropped into Enabled, or into another
+            # playlist, is one the operator wants played there.
+            Playlist.objects.filter(
+                playlist_id__in=[
+                    item.child_playlist_id
+                    for item in placed
+                    if item.child_playlist_id is not None
+                ],
+                is_enabled=False,
+            ).update(is_enabled=True)
         placed_ids = {item.id for item in placed}
         rest = [
             item
@@ -457,10 +473,175 @@ def duplicate_playlist_items(item_ids: list[int]) -> tuple[int, list[str]]:
                             playlist=playlist,
                             asset=item.asset,
                             position=item.position,
+                            duration=item.duration,
+                            loops=item.loops,
                         )
                     )
             _renumber(playlist, sequence)
     return len(wanted), skipped
+
+
+def _switch_on(asset_ids: list[str]) -> None:
+    """The Assets page gave these assets a slot: they play.
+
+    On that page an asset is enabled by holding a slot, in Enabled or
+    in a playlist; there is no separate switch. ``is_enabled`` (which
+    the evaluator and every API version still read) follows. Only the
+    web UI's own paths call this: an API client that adds an item
+    keeps the API's rule, where the flag is the client's to set.
+    ``update()`` on purpose: no Asset signal, so no slot is added
+    behind the caller's back.
+    """
+    Asset.objects.filter(asset_id__in=asset_ids, is_enabled=False).update(
+        is_enabled=True
+    )
+
+
+def switch_off_unscheduled(asset_ids: list[str]) -> None:
+    """The Assets page took slots away: an asset left with none is
+    off. Without this it would stay ``is_enabled`` with nowhere to
+    play, and the API would report it as enabled."""
+    scheduled = set(
+        PlaylistItem.objects.filter(asset_id__in=asset_ids).values_list(
+            'asset_id', flat=True
+        )
+    )
+    Asset.objects.filter(
+        asset_id__in=[i for i in asset_ids if i not in scheduled],
+        is_enabled=True,
+    ).update(is_enabled=False)
+
+
+def add_assets_to_playlist(
+    asset_ids: list[str],
+    target: Playlist,
+    *,
+    before_item_id: int | None = None,
+) -> tuple[int, list[str]]:
+    """Give each asset a new slot in ``target``.
+
+    The slots land together, in the order given, before the item
+    ``before_item_id`` or at the end. An asset already in ``target``
+    simply gains another slot: that is how the same file plays twice.
+
+    An asset that is still processing, or whose processing failed, is
+    left out: a slot switches the asset on, and neither has a file the
+    screen can play yet. Ids that match nothing are ignored. Returns
+    how many slots were created and one sentence for each asset that
+    was left out.
+    """
+    by_id = {
+        asset.asset_id: asset
+        for asset in Asset.objects.filter(asset_id__in=asset_ids)
+    }
+    wanted: list[Asset] = []
+    skipped: list[str] = []
+    for asset_id in asset_ids:
+        asset = by_id.get(asset_id)
+        if asset is None:
+            continue
+        name = asset.name or 'An asset'
+        metadata = asset.metadata if isinstance(asset.metadata, dict) else {}
+        if asset.is_processing:
+            skipped.append(f'“{name}” is still processing')
+        elif metadata.get('error_message'):
+            skipped.append(f'“{name}” failed to process: open it to see why')
+        else:
+            wanted.append(asset)
+    if not wanted:
+        return 0, skipped
+    with transaction.atomic():
+        rest = list(target.items.order_by('position', 'id'))
+        placed = [
+            PlaylistItem.objects.create(
+                playlist=target, asset=asset, position=0
+            )
+            for asset in wanted
+        ]
+        index = next(
+            (i for i, item in enumerate(rest) if item.id == before_item_id),
+            len(rest),
+        )
+        _renumber(target, rest[:index] + placed + rest[index:])
+        _switch_on([asset.asset_id for asset in wanted])
+    return len(placed), skipped
+
+
+def park_playlist(playlist: Playlist) -> None:
+    """Take a playlist out of play without losing it.
+
+    A top-level playlist keeps its slot in the Default playlist and is
+    switched off; one nested in another playlist first moves to the
+    end of the Default playlist. Either way it stays listed under
+    Playlists on the Assets page, with everything in it.
+    """
+    if playlist.is_default:
+        return
+    parent_item = getattr(playlist, 'parent_item', None)
+    default = get_default_playlist()
+    with transaction.atomic():
+        if parent_item is None:
+            last = default.items.order_by('-position').first()
+            PlaylistItem.objects.create(
+                playlist=default,
+                child_playlist=playlist,
+                position=last.position + 1 if last else 0,
+            )
+        elif parent_item.playlist_id != default.playlist_id:
+            last = default.items.order_by('-position').first()
+            parent_item.playlist = default
+            parent_item.position = last.position + 1 if last else 0
+            parent_item.save(update_fields=['playlist', 'position'])
+        if playlist.is_enabled:
+            playlist.is_enabled = False
+            playlist.save(update_fields=['is_enabled'])
+
+
+def remove_playlist_items(item_ids: list[int]) -> tuple[int, int]:
+    """Remove slots. An asset slot is deleted (the file is kept, and
+    the asset is switched off when that was its last slot); a playlist
+    row is parked, never deleted. Returns ``(assets, playlists)``.
+    """
+    items = list(
+        PlaylistItem.objects.filter(id__in=item_ids).select_related(
+            'asset', 'child_playlist', 'playlist'
+        )
+    )
+    assets = playlists = 0
+    removed_assets: list[str] = []
+    with transaction.atomic():
+        for item in items:
+            if item.child_playlist is not None:
+                park_playlist(item.child_playlist)
+                playlists += 1
+            else:
+                removed_assets.append(str(item.asset_id))
+                item.delete()
+                assets += 1
+        switch_off_unscheduled(removed_assets)
+    return assets, playlists
+
+
+def save_library_order(asset_ids: list[str]) -> None:
+    """Persist the order of the Assets page's "All assets" table.
+
+    ``asset_ids`` is the wanted order. Assets it leaves out keep their
+    relative order after the listed ones, so a list built from a
+    filtered or stale page cannot drop rows. ``update()`` on purpose:
+    this is not a playback change and must not wake the play-order
+    mirror.
+    """
+    known = dict(
+        Asset.objects.order_by('library_order', 'asset_id').values_list(
+            'asset_id', 'library_order'
+        )
+    )
+    listed = [i for i in dict.fromkeys(asset_ids) if i in known]
+    listed_set = set(listed)
+    sequence = listed + [i for i in known if i not in listed_set]
+    for order, asset_id in enumerate(sequence):
+        if known[asset_id] != order:
+            Asset.objects.filter(asset_id=asset_id).update(library_order=order)
 
 
 def save_schedule_ordering(refs: list[str]) -> None:
