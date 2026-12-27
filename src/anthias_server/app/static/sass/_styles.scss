@@ -4428,6 +4428,22 @@ body.auth-body {
   color: var(--surface-text-muted);
 }
 
+// The shuffle switch of a list (Enabled, a playlist, a sub-playlist):
+// a button that stays lit while the list plays in a random order. Lit
+// is the accent fill of the primary button, which reads on the white
+// cards and on the dark Enabled card alike.
+.shuffle-toggle[aria-pressed='true'] {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+
+  &:hover:not(:disabled):not(.disabled) {
+    background: var(--color-accent-strong);
+    border-color: var(--color-accent-strong);
+    color: var(--color-accent-text);
+  }
+}
+
 // A playlist's settings: name, hours, repeat.
 .playlist-card__panel {
   margin: 0.25rem 0 0.5rem 2rem;

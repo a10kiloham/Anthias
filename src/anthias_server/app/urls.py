@@ -131,6 +131,11 @@ urlpatterns = [
         name='playlists_toggle_repeat',
     ),
     path(
+        'playlists/<str:playlist_id>/toggle-shuffle/',
+        views.playlists_toggle_shuffle,
+        name='playlists_toggle_shuffle',
+    ),
+    path(
         'playlists/<str:playlist_id>/schedule/',
         views.playlists_schedule,
         name='playlists_schedule',

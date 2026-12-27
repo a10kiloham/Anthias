@@ -827,6 +827,11 @@ class _Forest:
             'depth': depth,
             'total_seconds': total_seconds,
             'asset_count': asset_count,
+            # Holds a playlist itself, so it cannot go inside another
+            # one: playlists nest one level deep on the Assets page.
+            'has_playlists': any(
+                entry['child'] is not None for entry in entries
+            ),
         }
 
 
@@ -982,6 +987,9 @@ def assets() -> dict[str, Any]:
         'default_playlist': default,
         'enabled_entries': enabled_entries,
         'enabled_seconds': enabled_seconds,
+        # Enabled's shuffle switch is the device setting; a playlist's
+        # is its own column (playlist_eval.shuffles).
+        'enabled_shuffle': bool(settings['shuffle_playlist']),
         'playlist_cards': cards,
         'library': library,
         # Every list a slot can go to, for the bulk bar: Enabled first,

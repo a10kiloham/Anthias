@@ -33,18 +33,21 @@
   <div x-init="syncTargets({{ playlist_options|json_attr }})" hidden></div>
 
   <section id="enabled-section" class="surface surface--active board-section" aria-labelledby="enabled-title">
-    <header class="surface__header board-head" data-drop-into="{{ default_playlist.playlist_id }}">
+    <header class="surface__header board-head" data-drop-into="{{ default_playlist.playlist_id }}" data-nest="any">
       <div class="surface__header-left">
         {% if enabled_entries %}
         <input type="checkbox" class="app-check-input playlist-check" data-select-all="enabled"
                title="Select everything in Enabled" aria-label="Select everything in Enabled">
         {% endif %}
         <h2 id="enabled-title"><i class="ti ti-player-play mr-2" aria-hidden="true"></i>Enabled</h2>
-        <span class="board-head__hint">Plays on the screen, top to bottom.</span>
+        <span class="board-head__hint">{% if enabled_shuffle %}Plays on the screen in a random order. A playlist stays together.{% else %}Plays on the screen, top to bottom.{% endif %}</span>
       </div>
-      <span class="surface__count">{{ enabled_entries|length }} item{{ enabled_entries|length|pluralize }}{% if enabled_seconds %} · {{ enabled_seconds|humanize_duration }}{% endif %}</span>
+      <div class="board-head__tools">
+        {% include "_shuffle_toggle.html" with playlist_id=default_playlist.playlist_id on=enabled_shuffle label="Enabled" compact=False %}
+        <span class="surface__count">{{ enabled_entries|length }} item{{ enabled_entries|length|pluralize }}{% if enabled_seconds %} · {{ enabled_seconds|humanize_duration }}{% endif %}</span>
+      </div>
     </header>
-    <ul class="playlist-items board-list" data-playlist-id="{{ default_playlist.playlist_id }}" data-list="enabled">
+    <ul class="playlist-items board-list" data-playlist-id="{{ default_playlist.playlist_id }}" data-list="enabled" data-nest="any">
       {% for entry in enabled_entries %}
       {% if entry.asset %}
       {% include "_slot_row.html" with entry=entry where='Enabled' %}
@@ -87,7 +90,8 @@
       {% for node in playlist_cards %}
       <li class="playlist-row playlist-row--playlist playlist-row--card"
           id="playlist-{{ node.playlist.playlist_id }}"
-          data-item-id="{{ node.item.id }}" data-kind="playlist" data-card="true">
+          data-item-id="{{ node.item.id }}" data-kind="playlist" data-card="true"
+          {% if node.has_playlists %}data-has-playlists="true"{% endif %}>
         {% include "_playlist_card.html" with node=node item=node.item top=True %}
       </li>
       {% empty %}

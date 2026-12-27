@@ -703,6 +703,12 @@ class Playlist(PlayWindowMixin):
     name = models.TextField()
     is_enabled = models.BooleanField(default=True)
     repeat = models.BooleanField(default=True)
+    # Play this playlist's rows in a random order. Each playlist has
+    # its own switch: a playlist inside a shuffled one stays together
+    # as one row and follows its own. Not read for the Default
+    # playlist, whose switch is the device's ``shuffle_playlist``
+    # setting (see ``playlist_eval.shuffles``).
+    shuffle = models.BooleanField(default=False)
     # Exactly one playlist carries is_default=True: the landing target
     # for every write path that doesn't name a playlist (v1/v1.1/v1.2
     # creates, the HTML add-asset form, app installs, default assets).

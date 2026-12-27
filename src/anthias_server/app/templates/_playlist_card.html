@@ -9,6 +9,10 @@
 
    A top-level playlist plays when its switch is on (it is then a row
    of Enabled). A sub-playlist plays whenever its parent does.
+
+   Playlists nest one level deep. data-nest tells the drag code what
+   a list takes: "flat" (a top-level playlist) takes playlists that
+   hold none themselves, "none" (a sub-playlist) takes assets only.
 {% endcomment %}
 {% with playlist=node.playlist %}
 <div
@@ -16,7 +20,7 @@
   x-data="playlistCard('{{ playlist.playlist_id }}', false)"
   data-playlist-id="{{ playlist.playlist_id }}"
 >
-  <header class="playlist-head" data-drop-into="{{ playlist.playlist_id }}">
+  <header class="playlist-head" data-drop-into="{{ playlist.playlist_id }}" data-nest="{% if top %}flat{% else %}none{% endif %}">
     <button type="button" class="drag-handle" data-drag-handle
             title="{% if top %}Drag into Enabled to play it, or into another playlist{% else %}Drag to move. Arrow keys reorder.{% endif %}"
             aria-label="Move playlist {{ playlist.name }}: drag{% if not top %}, or press the up or down arrow{% endif %}">
@@ -70,6 +74,8 @@
         </div>
       </form>
       {% endif %}
+
+      {% include "_shuffle_toggle.html" with playlist_id=playlist.playlist_id on=playlist.shuffle label=playlist.name compact=True %}
 
       <button type="button" class="app-btn app-btn-icon"
               @click="settingsOpen = !settingsOpen; if (settingsOpen) open = true"
@@ -157,13 +163,14 @@
   </div>
 
   <ul class="playlist-items" x-show="open" x-cloak
-      data-playlist-id="{{ playlist.playlist_id }}">
+      data-playlist-id="{{ playlist.playlist_id }}" data-nest="{% if top %}flat{% else %}none{% endif %}">
     {% for entry in node.entries %}
     {% if entry.asset %}
     {% include "_slot_row.html" with entry=entry where=playlist.name %}
     {% else %}
     <li class="playlist-row playlist-row--playlist"
-        data-item-id="{{ entry.item.id }}" data-kind="playlist">
+        data-item-id="{{ entry.item.id }}" data-kind="playlist"
+        {% if entry.child.has_playlists %}data-has-playlists="true"{% endif %}>
       {% include "_playlist_card.html" with node=entry.child item=entry.item top=False %}
     </li>
     {% endif %}

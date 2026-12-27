@@ -15,11 +15,14 @@ import {
   bootBoard,
   clearBoardSelection,
   dropAction,
+  holdLateRefresh,
+  nestRefusal,
   planLibraryOrder,
   playlistCard,
   resetBoardState,
   syncSelection,
   type DragSource,
+  type Zone,
 } from './board'
 
 interface Posted {
@@ -137,20 +140,39 @@ describe('what a drop means', () => {
     kind: 'items',
     hasAssetSlot: true,
     hasPlaylist: false,
+    holdsPlaylists: false,
+    home: 'enabled',
     fromCard: false,
   }
-  const subPlaylist: DragSource = { ...slot, hasAssetSlot: false, hasPlaylist: true }
-  const card: DragSource = { ...subPlaylist, fromCard: true }
-  const library: DragSource = { ...slot, kind: 'assets', hasAssetSlot: false }
+  const subPlaylist: DragSource = {
+    ...slot,
+    hasAssetSlot: false,
+    hasPlaylist: true,
+    home: 'lobby',
+  }
+  const card: DragSource = { ...subPlaylist, home: '', fromCard: true }
+  const library: DragSource = {
+    ...slot,
+    kind: 'assets',
+    hasAssetSlot: false,
+    home: '',
+  }
+  // The three kinds of list: Enabled, a top-level playlist, and a
+  // sub-playlist.
+  const enabled: Zone = { type: 'list', playlistId: 'enabled', nest: 'any' }
+  const playlist: Zone = { type: 'list', playlistId: 'p', nest: 'flat' }
+  const inner: Zone = { type: 'list', playlistId: 'inner', nest: 'none' }
 
   test('a library row adds a slot to a list and reorders the library', () => {
-    expect(dropAction(library, { type: 'list', playlistId: 'p' })).toBe('add')
+    expect(dropAction(library, playlist)).toBe('add')
+    expect(dropAction(library, inner)).toBe('add')
     expect(dropAction(library, { type: 'library' })).toBe('library-order')
     expect(dropAction(library, { type: 'playlists' })).toBeNull()
   })
 
   test('a slot moves between lists and is removed over All assets', () => {
-    expect(dropAction(slot, { type: 'list', playlistId: 'p' })).toBe('place')
+    expect(dropAction(slot, playlist)).toBe('place')
+    expect(dropAction(slot, inner)).toBe('place')
     expect(dropAction(slot, { type: 'library' })).toBe('remove')
     expect(dropAction(slot, { type: 'playlists' })).toBeNull()
   })
@@ -165,7 +187,57 @@ describe('what a drop means', () => {
     // Letting go over the section the card came from is a change of
     // mind. It must not switch the playlist off.
     expect(dropAction(card, { type: 'playlists' })).toBeNull()
-    expect(dropAction(card, { type: 'list', playlistId: 'p' })).toBe('place')
+    expect(dropAction(card, playlist)).toBe('place')
+  })
+
+  describe('playlists nest one level deep', () => {
+    const holdsOne: DragSource = { ...card, holdsPlaylists: true }
+
+    test('Enabled takes any playlist', () => {
+      expect(dropAction(card, enabled)).toBe('place')
+      expect(dropAction(holdsOne, enabled)).toBe('place')
+      expect(dropAction(subPlaylist, enabled)).toBe('place')
+      expect(nestRefusal(holdsOne, enabled)).toBe('')
+    })
+
+    test('a playlist takes one that holds no playlist itself', () => {
+      expect(dropAction(card, playlist)).toBe('place')
+      expect(dropAction(subPlaylist, playlist)).toBe('place')
+      expect(dropAction(holdsOne, playlist)).toBeNull()
+      expect(nestRefusal(holdsOne, playlist)).toBe(
+        'It holds a playlist, so it cannot go inside one',
+      )
+    })
+
+    test('a sub-playlist takes assets only', () => {
+      expect(dropAction(card, inner)).toBeNull()
+      expect(dropAction(subPlaylist, inner)).toBeNull()
+      expect(nestRefusal(card, inner)).toBe('A sub-playlist holds assets only')
+      // A drag that carries a playlist is refused whole, even with
+      // asset slots ticked beside it: half a drop would be a surprise.
+      expect(
+        dropAction({ ...subPlaylist, hasAssetSlot: true }, inner),
+      ).toBeNull()
+    })
+
+    test('a playlist can always be reordered in the list it is in', () => {
+      // A deeper tree can exist (made through the API): its rows must
+      // still be movable where they are, and out.
+      const deep: DragSource = {
+        ...subPlaylist,
+        holdsPlaylists: true,
+        home: 'p',
+      }
+      expect(dropAction(deep, playlist)).toBe('place')
+      expect(dropAction({ ...subPlaylist, home: 'inner' }, inner)).toBe('place')
+      expect(dropAction(deep, enabled)).toBe('place')
+    })
+
+    test('nothing is refused for assets', () => {
+      expect(nestRefusal(slot, inner)).toBe('')
+      expect(nestRefusal(library, inner)).toBe('')
+      expect(nestRefusal(card, { type: 'library' })).toBe('')
+    })
   })
 })
 
@@ -390,6 +462,35 @@ describe('open playlists', () => {
     card.set(false)
     expect(playlistCard('lunch', false).open).toBe(false)
   })
+
+  test('a playlist opens when rows are put into it', () => {
+    // Otherwise the ticked assets vanish into a closed card and the
+    // operator cannot see that anything happened.
+    box('[data-select-asset="salad"]').click()
+    boardBulk('add', 'lunch')
+    expect(playlistCard('lunch', false).open).toBe(true)
+  })
+
+  test('adding to Enabled opens nothing: it has no card', () => {
+    box('[data-select-asset="salad"]').click()
+    boardBulk('add', 'default')
+    expect(playlistCard('default', false).open).toBe(false)
+    expect(playlistCard('lunch', false).open).toBe(false)
+  })
+
+  test('a sub-playlist opens together with the playlist it is in', () => {
+    const lunch = document.querySelector('ul[data-playlist-id="lunch"]')
+    lunch?.insertAdjacentHTML(
+      'beforeend',
+      `<li class="playlist-row" data-item-id="9" data-kind="playlist">
+         <ul class="playlist-items" data-playlist-id="specials"></ul>
+       </li>`,
+    )
+    box('[data-select-item="1"]').click()
+    boardBulk('move', 'specials')
+    expect(playlistCard('specials', false).open).toBe(true)
+    expect(playlistCard('lunch', false).open).toBe(true)
+  })
 })
 
 describe('the background poll', () => {
@@ -403,6 +504,43 @@ describe('the background poll', () => {
     box('[data-select-item="1"]').click()
     box('[data-select-item="1"]').focus()
     expect(assetBoardIdle()).toBe(true)
+  })
+})
+
+describe('a background refresh that comes back late', () => {
+  const answer = (verb: string, target: Element | null) => ({
+    requestConfig: { verb },
+    target,
+    shouldSwap: true,
+  })
+  const table = () => document.getElementById('asset-table')
+
+  test('is swapped in while the tables are idle', () => {
+    const refresh = answer('get', table())
+    holdLateRefresh(refresh)
+    expect(refresh.shouldSwap).toBe(true)
+  })
+
+  test('is dropped while a value is being typed', () => {
+    // The poll left before the operator clicked into the field.
+    box('#library-section input[name="name"]').focus()
+    const refresh = answer('get', table())
+    holdLateRefresh(refresh)
+    expect(refresh.shouldSwap).toBe(false)
+  })
+
+  test("the operator's own change is always swapped in", () => {
+    box('#library-section input[name="name"]').focus()
+    const change = answer('post', table())
+    holdLateRefresh(change)
+    expect(change.shouldSwap).toBe(true)
+  })
+
+  test('answers for other parts of the page are left alone', () => {
+    box('#library-section input[name="name"]').focus()
+    const other = answer('get', document.body)
+    holdLateRefresh(other)
+    expect(other.shouldSwap).toBe(true)
   })
 })
 

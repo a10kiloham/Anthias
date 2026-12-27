@@ -60,7 +60,7 @@ from time import monotonic, sleep
 from typing import Any
 
 import pytest
-from playwright.sync_api import Locator, Page, expect
+from playwright.sync_api import Locator, Page, Route, expect
 
 from anthias_server.app.models import (
     Asset,
@@ -2691,6 +2691,161 @@ def test_drag_asset_into_playlist_and_x_takes_it_out(
     )
     assert Asset.objects.filter(asset_id=unused.asset_id).exists()
     assert Playlist.objects.filter(pk=playlist.pk).exists()
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_playlists_nest_one_level_deep(reset_assets: None, page: Page) -> None:
+    """A playlist can hold sub-playlists; a sub-playlist holds assets
+    only, and a playlist that holds one cannot go inside another. The
+    drag shows no drop place there and says why beside the pointer;
+    letting go changes nothing."""
+    outer = Playlist.objects.create(name='Lobby loop')
+    append_playlist_to_default(outer)
+    inner = Playlist.objects.create(name='Menus')
+    PlaylistItem.objects.create(playlist=outer, child_playlist=inner)
+    other = Playlist.objects.create(name='Specials')
+    append_playlist_to_default(other)
+    page.goto(ASSETS_URL)
+    outer_card = page.locator(f'#playlist-{outer.playlist_id}')
+    other_card = page.locator(f'#playlist-{other.playlist_id}')
+    expect(outer_card).to_be_visible()
+    _disable_asset_poll(page)
+    _open_card(outer_card)
+    ghost = page.locator('.playlist-drag-ghost')
+    inner_head = outer_card.locator(
+        f'.playlist-group[data-playlist-id="{inner.playlist_id}"] '
+        '> .playlist-head'
+    )
+
+    # Into the sub-playlist: nothing but assets.
+    _begin_drag(
+        page, other_card.locator('.playlist-head [data-drag-handle]').first
+    )
+    _drag_over(page, inner_head)
+    expect(ghost).to_have_text('A sub-playlist holds assets only')
+    expect(inner_head).not_to_have_class(re.compile(r'\bis-drop-into\b'))
+    page.mouse.up()
+    expect(ghost).to_have_count(0)
+
+    # A playlist that holds one, into another playlist.
+    other_head = other_card.locator('.playlist-head').first
+    _begin_drag(
+        page, outer_card.locator('.playlist-head [data-drag-handle]').first
+    )
+    _drag_over(page, other_head)
+    expect(ghost).to_have_text(
+        'It holds a playlist, so it cannot go inside one'
+    )
+    page.mouse.up()
+    expect(ghost).to_have_count(0)
+
+    # Nothing moved.
+    expect(other_card).to_be_visible()
+    expect(outer_card).to_be_visible()
+    assert Playlist.objects.get(pk=other.pk).parent_item.playlist.is_default
+    assert Playlist.objects.get(pk=outer.pk).parent_item.playlist.is_default
+    assert not inner.items.exists()
+
+    # One level is allowed: the flat playlist goes into the other one.
+    _begin_drag(
+        page, other_card.locator('.playlist-head [data-drag-handle]').first
+    )
+    _drag_over(page, outer_card.locator('.playlist-head').first)
+    expect(ghost).to_have_text('Specials')
+    page.mouse.up()
+    _wait_db(
+        lambda: (
+            Playlist.objects.get(pk=other.pk).parent_item.playlist_id
+            == outer.playlist_id
+        ),
+        description='flat playlist nested one level deep',
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_a_closed_playlist_opens_when_something_lands_in_it(
+    reset_assets: None, page: Page
+) -> None:
+    """A row dropped on a closed playlist would vanish into it. The
+    playlist opens instead, so the operator sees where the row went."""
+    playlist = Playlist.objects.create(name='Lobby loop', is_enabled=False)
+    append_playlist_to_default(playlist)
+    unused = _create_unused(asset_disabled)
+    page.goto(ASSETS_URL)
+    card = page.locator(f'#playlist-{playlist.playlist_id}')
+    title = card.locator('.playlist-card__title').first
+    expect(title).to_have_attribute('aria-expanded', 'false')
+    _disable_asset_poll(page)
+
+    _begin_drag(
+        page,
+        _library_row(page, unused.asset_id).locator('[data-drag-handle]'),
+    )
+    # Let go straight away: resting on the header would open the card
+    # by itself, and that is not what this test is about.
+    _drag_over(page, card.locator('.playlist-head').first)
+    page.mouse.up()
+
+    expect(title).to_have_attribute('aria-expanded', 'true')
+    expect(
+        card.locator(f'li.slot-row[data-asset-id="{unused.asset_id}"]')
+    ).to_be_visible()
+
+
+@pytest.mark.integration
+@pytest.mark.django_db(transaction=True)
+def test_shuffle_is_switched_per_list(reset_assets: None, page: Page) -> None:
+    """Enabled and every playlist have a shuffle button of their own.
+    A button lights up on the click, before the server has answered,
+    and switching one list leaves the others as they were."""
+    playlist = Playlist.objects.create(name='Lobby loop', is_enabled=True)
+    append_playlist_to_default(playlist)
+    page.goto(ASSETS_URL)
+    _disable_asset_poll(page)
+    enabled = page.locator('#enabled-section .board-head .shuffle-toggle')
+    mine = page.locator(
+        f'#playlist-{playlist.playlist_id} .playlist-head .shuffle-toggle'
+    ).first
+    expect(enabled).to_have_attribute('aria-pressed', 'false')
+    expect(mine).to_have_attribute('aria-pressed', 'false')
+
+    # Hold the request back: the button must not wait for the answer.
+    held: list[Route] = []
+    page.route('**/toggle-shuffle/', lambda route: held.append(route))
+    mine.click()
+    expect(mine).to_have_attribute('aria-pressed', 'true')
+    assert not Playlist.objects.get(pk=playlist.pk).shuffle
+    held[0].continue_()
+    page.unroute('**/toggle-shuffle/')
+    _wait_db(
+        lambda: Playlist.objects.get(pk=playlist.pk).shuffle,
+        description='playlist shuffled',
+    )
+    expect(mine).to_have_attribute('aria-pressed', 'true')
+    expect(enabled).to_have_attribute('aria-pressed', 'false')
+    expect(
+        page.locator(
+            f'#enabled-section li[data-playlist="{playlist.playlist_id}"]'
+        )
+    ).to_contain_text('Shuffled')
+
+    # Enabled's switch is the device setting; put it back afterwards,
+    # because the settings file outlives this test.
+    hint = page.locator('#enabled-section .board-head__hint')
+    try:
+        enabled.click()
+        expect(hint).to_contain_text('in a random order')
+        expect(enabled).to_have_attribute('aria-pressed', 'true')
+        expect(mine).to_have_attribute('aria-pressed', 'true')
+    finally:
+        page.reload()
+        if enabled.get_attribute('aria-pressed') == 'true':
+            enabled.click()
+    expect(hint).to_contain_text('top to bottom')
+    expect(enabled).to_have_attribute('aria-pressed', 'false')
+    expect(mine).to_have_attribute('aria-pressed', 'true')
 
 
 @pytest.mark.integration

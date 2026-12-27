@@ -4,6 +4,7 @@ behind it (thin wrappers over the same model operations as the v2
 API — these pin the form-side behaviour and the partial contract)."""
 
 import json
+import re
 from datetime import timedelta
 from typing import Any
 from unittest import mock
@@ -516,7 +517,9 @@ def test_nested_playlist_renders_recursively(client: Client) -> None:
     ]
     assert '<h3>InnerList</h3>' in inner_group
     inner_list = inner_group[
-        inner_group.index(f'data-playlist-id="{inner.playlist_id}">') :
+        inner_group.index(
+            f'data-playlist-id="{inner.playlist_id}" data-nest="none">'
+        ) :
     ]
     assert (
         f'data-item-id="{leaf.id}" data-kind="asset" '
@@ -1325,6 +1328,240 @@ def test_a_refused_playlist_move_switches_nothing_on(client: Client) -> None:
     }
 
 
+def _sub(parent: Playlist, name: str) -> Playlist:
+    """A sub-playlist: a playlist that is a row of ``parent``."""
+    playlist = Playlist.objects.create(name=name)
+    PlaylistItem.objects.create(
+        playlist=parent,
+        child_playlist=playlist,
+        position=parent.items.count(),
+    )
+    return playlist
+
+
+@pytest.mark.django_db
+def test_a_sub_playlist_holds_assets_only(client: Client) -> None:
+    """Playlists nest one level deep: a playlist that is inside
+    another one cannot hold a playlist. Nothing moves, and nothing is
+    switched on."""
+    outer = _top_level('Outer')
+    inner = _sub(outer, 'Inner')
+    other = _top_level('Other', is_enabled=False)
+
+    response = _items(
+        client,
+        action='move',
+        item_ids=str(other.parent_item.id),
+        target_playlist_id=inner.playlist_id,
+    )
+
+    assert _toast(response) == {
+        'kind': 'error',
+        'message': '“Inner” is inside a playlist, so it cannot hold '
+        'another playlist',
+    }
+    assert _ids(inner) == []
+    other.refresh_from_db()
+    assert other.is_enabled is False
+    assert other.parent_item.playlist.is_default
+
+
+@pytest.mark.django_db
+def test_a_playlist_that_holds_one_cannot_go_inside_another(
+    client: Client,
+) -> None:
+    outer = _top_level('Outer')
+    _sub(outer, 'Inner')
+    other = _top_level('Other')
+
+    response = _items(
+        client,
+        action='move',
+        item_ids=str(outer.parent_item.id),
+        target_playlist_id=other.playlist_id,
+    )
+
+    assert _toast(response) == {
+        'kind': 'error',
+        'message': '“Outer” holds a playlist, so it cannot go inside '
+        'another one',
+    }
+    assert _ids(other) == []
+    assert _cards() == ['Other', 'Outer']
+
+
+@pytest.mark.django_db
+def test_a_sub_playlist_moves_between_playlists_and_out_to_enabled(
+    client: Client,
+) -> None:
+    """One level is not a cage: a sub-playlist can change parent, and
+    can be dragged up into Enabled, where it becomes a top-level
+    playlist."""
+    default = get_default_playlist()
+    outer = _top_level('Outer')
+    inner = _sub(outer, 'Inner')
+    other = _top_level('Other')
+
+    response = _items(
+        client,
+        action='move',
+        item_ids=str(inner.parent_item.id),
+        target_playlist_id=other.playlist_id,
+    )
+    assert _toast(response)['kind'] == 'success'
+    assert _ids(other) == [f'playlist:{inner.playlist_id}']
+    assert _ids(outer) == []
+
+    inner = Playlist.objects.get(pk=inner.pk)
+    response = _items(
+        client,
+        action='move',
+        item_ids=str(inner.parent_item.id),
+        target_playlist_id=default.playlist_id,
+    )
+    assert _toast(response)['kind'] == 'success'
+    assert _cards() == ['Inner', 'Other', 'Outer']
+    assert _enabled_playlists() == ['Outer', 'Other', 'Inner']
+
+
+@pytest.mark.django_db
+def test_assets_ticked_beside_a_refused_playlist_still_move(
+    client: Client,
+) -> None:
+    """The bulk bar can carry asset slots and a playlist row together.
+    The assets go where they were sent; the playlist that may not is
+    named in the answer."""
+    outer = _top_level('Outer')
+    inner = _sub(outer, 'Inner')
+    deepest_wanted = _sub(outer, 'Sibling')
+    asset = _make_asset('a')
+    slot = PlaylistItem.objects.create(playlist=outer, asset=asset, position=9)
+
+    response = _items(
+        client,
+        action='move',
+        item_ids=f'{slot.id},{deepest_wanted.parent_item.id}',
+        target_playlist_id=inner.playlist_id,
+    )
+
+    assert _toast(response) == {
+        'kind': 'error',
+        'message': 'Moved 1 item to “Inner”. “Inner” is inside a '
+        'playlist, so it cannot hold another playlist',
+    }
+    assert _ids(inner) == ['a']
+    assert f'playlist:{deepest_wanted.playlist_id}' in _ids(outer)
+
+
+@pytest.mark.django_db
+def test_a_deeper_tree_can_be_reordered_and_taken_apart(
+    client: Client,
+) -> None:
+    """The API still accepts deeper nesting. Such a tree must not be
+    stuck on the page: a row can be reordered where it is, and moved
+    up and out, one level at a time."""
+    default = get_default_playlist()
+    outer = _top_level('Outer')
+    middle = _sub(outer, 'Middle')
+    deepest = _sub(middle, 'Deepest')
+    asset = _make_asset('a')
+    PlaylistItem.objects.create(playlist=middle, asset=asset, position=1)
+
+    # Reorder inside the sub-playlist that (irregularly) holds one.
+    response = _items(
+        client,
+        action='move',
+        item_ids=str(_item(middle, 'a').id),
+        target_playlist_id=middle.playlist_id,
+        before_item_id=str(deepest.parent_item.id),
+    )
+    assert _toast(response)['kind'] == 'success'
+    assert _ids(middle) == ['a', f'playlist:{deepest.playlist_id}']
+    response = _items(
+        client,
+        action='move',
+        item_ids=str(deepest.parent_item.id),
+        target_playlist_id=middle.playlist_id,
+        before_item_id=str(_item(middle, 'a').id),
+    )
+    assert _toast(response)['kind'] == 'success'
+    assert _ids(middle) == [f'playlist:{deepest.playlist_id}', 'a']
+
+    # Out to Enabled, with what it holds.
+    response = _items(
+        client,
+        action='move',
+        item_ids=str(middle.parent_item.id),
+        target_playlist_id=default.playlist_id,
+    )
+    assert _toast(response)['kind'] == 'success'
+    assert _cards() == ['Middle', 'Outer']
+    assert _ids(Playlist.objects.get(pk=middle.pk)) == [
+        f'playlist:{deepest.playlist_id}',
+        'a',
+    ]
+
+
+@pytest.mark.django_db
+def test_board_tells_the_drag_code_what_each_list_takes(
+    client: Client,
+) -> None:
+    """Enabled takes any playlist, a top-level playlist takes flat
+    ones, a sub-playlist takes none; and a playlist that holds one is
+    marked, on its card and on its row in Enabled."""
+    outer = _top_level('Outer')
+    inner = _sub(outer, 'Inner')
+    flat = _top_level('Flat')
+    default = get_default_playlist()
+
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+
+    def nest_of(playlist: Playlist) -> list[str]:
+        return re.findall(
+            rf'data-(?:drop-into|playlist-id)="{playlist.playlist_id}"'
+            r'[^>]*data-nest="(\w+)"',
+            body,
+        )
+
+    assert nest_of(default) == ['any', 'any']
+    assert nest_of(outer) == ['flat', 'flat']
+    assert nest_of(flat) == ['flat', 'flat']
+    assert nest_of(inner) == ['none', 'none']
+    outer_rows = re.findall(
+        rf'<li[^>]*data-item-id="{outer.parent_item.id}"[^>]*>', body
+    )
+    assert len(outer_rows) == 2  # its row in Enabled, and its card
+    assert all('data-has-playlists="true"' in row for row in outer_rows)
+    for playlist in (flat, inner):
+        rows = re.findall(
+            rf'<li[^>]*data-item-id="{playlist.parent_item.id}"[^>]*>', body
+        )
+        assert rows
+        assert not any('data-has-playlists' in row for row in rows)
+
+
+@pytest.mark.django_db
+def test_the_older_nest_address_keeps_to_one_level_too(
+    client: Client,
+) -> None:
+    outer = _top_level('Outer')
+    inner = _sub(outer, 'Inner')
+    other = _top_level('Other')
+
+    response = _hx(
+        client,
+        reverse('anthias_app:playlist_nest', args=[inner.playlist_id]),
+        {'child_playlist_id': other.playlist_id},
+    )
+
+    assert _toast(response) == {
+        'kind': 'error',
+        'message': '“Inner” is inside a playlist, so it cannot hold '
+        'another playlist',
+    }
+    assert _ids(inner) == []
+
+
 @pytest.mark.django_db
 def test_playlist_row_cannot_move_into_itself_or_be_copied(
     client: Client,
@@ -1436,12 +1673,41 @@ def test_add_without_a_row_appends_and_the_same_asset_can_go_in_twice(
         client, action='add', ids='a', target_playlist_id=default.playlist_id
     )
 
+    # The same asset may be in a list twice, so the repeat is allowed;
+    # the answer says so, so that a second tap on + by accident does
+    # not read like the first.
     assert _toast(response) == {
         'kind': 'success',
-        'message': 'Added 1 item to Enabled',
+        'message': 'Added “a” to Enabled again: it is there 2 times now',
     }
     assert _ids(default) == ['a', 'b', 'a']
     assert _library() == ['b', 'a']
+
+
+@pytest.mark.django_db
+def test_add_names_the_asset_and_the_list(client: Client) -> None:
+    """One asset added for the first time is named, with the list it
+    went to. Several at once are counted."""
+    for name in ('a', 'b'):
+        _make_asset(name)
+    target = _top_level('Target')
+
+    response = _items(
+        client, action='add', ids='a', target_playlist_id=target.playlist_id
+    )
+    assert _toast(response) == {
+        'kind': 'success',
+        'message': 'Added “a” to “Target”',
+    }
+
+    response = _items(
+        client, action='add', ids='a,b', target_playlist_id=target.playlist_id
+    )
+    assert _toast(response) == {
+        'kind': 'success',
+        'message': 'Added 2 items to “Target”',
+    }
+    assert _ids(target) == ['a', 'a', 'b']
 
 
 @pytest.mark.django_db
@@ -2596,3 +2862,151 @@ def test_a_play_order_change_still_reorders_a_list_with_repeats(
 
     assert _ids(default)[0] == 'b'
     assert sorted(_ids(default)) == ['a', 'a', 'b']
+
+
+# ---------------------------------------------------------------------------
+# Shuffle: one button on Enabled and one on every playlist.
+
+
+def _shuffle_url(playlist: Playlist) -> str:
+    return reverse(
+        'anthias_app:playlists_toggle_shuffle', args=[playlist.playlist_id]
+    )
+
+
+def _shuffle_button(markup: str) -> str:
+    """The shuffle button in ``markup``: its tag, up to the ``>``."""
+    start = markup.index('shuffle-toggle')
+    return markup[
+        markup.rindex('<button', 0, start) : markup.index('>', start)
+    ]
+
+
+@pytest.mark.django_db
+def test_each_playlist_has_its_own_shuffle_switch(client: Client) -> None:
+    """Pressing a playlist's button shuffles that playlist and no
+    other list, the board shows the button lit, and the viewer is told
+    to rebuild."""
+    menus = _top_level('Menus')
+    lobby = _top_level('Lobby')
+    body = client.get(reverse('anthias_app:assets_table')).content.decode()
+    assert 'aria-pressed="false"' in _shuffle_button(_card(body, menus))
+
+    with mock.patch(
+        'anthias_server.settings.ViewerPublisher.send_to_viewer'
+    ) as send:
+        response = _hx(client, _shuffle_url(menus), {'on': '1'})
+
+    send.assert_called_once_with('reload')
+    assert _toast(response)['message'] == '“Menus” plays in a random order'
+    menus.refresh_from_db()
+    lobby.refresh_from_db()
+    assert (menus.shuffle, lobby.shuffle) == (True, False)
+    body = response.content.decode()
+    assert 'aria-pressed="true"' in _shuffle_button(_card(body, menus))
+    assert 'aria-pressed="false"' in _shuffle_button(_card(body, lobby))
+    enabled = _section(body, 'enabled-section')
+    assert 'aria-pressed="false"' in _shuffle_button(enabled)
+    # Its row in Enabled says so too.
+    assert 'Its items play in a random order' in enabled
+
+
+@pytest.mark.django_db
+def test_shuffle_button_asks_for_a_state_so_a_double_click_is_safe(
+    client: Client,
+) -> None:
+    menus = _top_level('Menus')
+
+    _hx(client, _shuffle_url(menus), {'on': '1'})
+    response = _hx(client, _shuffle_url(menus), {'on': '1'})
+    menus.refresh_from_db()
+    assert menus.shuffle is True
+    # The lit button now asks for "off".
+    card = _card(response.content.decode(), menus)
+    form = card[: card.index('shuffle-toggle')]
+    assert 'name="on" value="0"' in form[form.rindex('<form') :]
+
+    response = _hx(client, _shuffle_url(menus), {'on': '0'})
+    menus.refresh_from_db()
+    assert menus.shuffle is False
+    assert _toast(response)['message'] == '“Menus” plays in the order shown'
+
+    # Without a state (a script, an old page) the switch flips.
+    _hx(client, _shuffle_url(menus), {})
+    menus.refresh_from_db()
+    assert menus.shuffle is True
+
+
+@pytest.mark.django_db
+def test_a_sub_playlist_has_a_shuffle_switch_of_its_own(
+    client: Client,
+) -> None:
+    menus = _top_level('Menus')
+    specials = _sub(menus, 'Specials')
+
+    response = _hx(client, _shuffle_url(specials), {'on': '1'})
+
+    menus.refresh_from_db()
+    specials.refresh_from_db()
+    assert (menus.shuffle, specials.shuffle) == (False, True)
+    card = _card(response.content.decode(), menus)
+    inner = card[card.index(f'data-playlist-id="{specials.playlist_id}"') :]
+    assert 'aria-pressed="false"' in _shuffle_button(card)
+    assert 'aria-pressed="true"' in _shuffle_button(inner)
+
+
+@pytest.mark.django_db
+def test_enabled_shuffle_is_the_device_setting(
+    client: Client, _isolated_settings_conf: None
+) -> None:
+    """Enabled's button and "Shuffle playlist" in Settings are one
+    switch: the button writes the device setting, which is also what
+    every API version reads, and no playlist's own switch moves."""
+    from anthias_server.settings import settings
+
+    default = get_default_playlist()
+    menus = _top_level('Menus')
+    assert settings['shuffle_playlist'] is False
+
+    response = _hx(client, _shuffle_url(default), {'on': '1'})
+
+    assert settings['shuffle_playlist'] is True
+    settings.load()
+    assert settings['shuffle_playlist'] is True
+    default.refresh_from_db()
+    menus.refresh_from_db()
+    assert (default.shuffle, menus.shuffle) == (False, False)
+    assert _toast(response)['message'] == 'Enabled plays in a random order'
+    body = response.content.decode()
+    enabled = _section(body, 'enabled-section')
+    assert 'aria-pressed="true"' in _shuffle_button(enabled)
+    assert 'in a random order. A playlist stays together.' in enabled
+    assert 'aria-pressed="false"' in _shuffle_button(_card(body, menus))
+    assert client.get('/api/v2/device_settings').json()['shuffle_playlist']
+
+    response = _hx(client, _shuffle_url(default), {'on': '0'})
+    assert settings['shuffle_playlist'] is False
+    assert _toast(response)['message'] == 'Enabled plays in the order shown'
+    enabled = _section(response.content.decode(), 'enabled-section')
+    assert 'Plays on the screen, top to bottom.' in enabled
+
+
+@pytest.mark.django_db
+def test_playing_tab_marks_what_is_shuffled(client: Client) -> None:
+    """The Playing tab edits nothing; it says which lists shuffle."""
+    from anthias_server.settings import settings
+
+    menus = _top_level('Menus', shuffle=True)
+    _top_level('Lobby')
+    _make_asset('a')
+
+    body = client.get(reverse('anthias_app:playing_partial')).content.decode()
+    assert body.count('aria-hidden="true"></i> shuffled') == 1
+    assert 'Shuffle is on for Enabled' not in body
+    assert menus.name in body
+
+    with mock.patch.dict(settings, {'shuffle_playlist': True}):
+        body = client.get(
+            reverse('anthias_app:playing_partial')
+        ).content.decode()
+    assert 'Shuffle is on for Enabled' in body

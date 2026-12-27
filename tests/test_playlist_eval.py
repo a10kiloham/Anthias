@@ -27,6 +27,7 @@ from anthias_server.app.playlist_eval import (
     WINDOWED_DEADLINE_CAP_SECONDS,
     evaluate_playlist,
     expand_occurrences,
+    play_order,
 )
 from anthias_server.settings import settings
 from anthias_viewer.scheduling import Scheduler
@@ -534,3 +535,286 @@ def test_item_effective_helpers_clamp() -> None:
     item.loops = 100000
     assert item.effective_duration() == 1
     assert item.effective_loops() == 100
+
+
+# ---------------------------------------------------------------------------
+# Shuffle, one switch per list: Enabled (the device setting), each
+# playlist, each sub-playlist. A playlist is one row of the list it is
+# in, so it stays together whatever that list does.
+
+
+def _shuffle_tree() -> tuple[Playlist, Playlist]:
+    """Enabled: a, Menus[x, y, z, Specials[s1, s2, s3]], b."""
+    default = get_default_playlist()
+    for asset_id in ('x', 'y', 'z', 's1', 's2', 's3'):
+        _remove_from_default(_make_asset(asset_id))
+    _make_asset('a')
+    _make_asset('b')
+    menus = _make_playlist('Menus')
+    _add(default, child=menus)
+    for position, row in enumerate(
+        (
+            default.items.get(asset_id='a'),
+            default.items.get(child_playlist=menus),
+            default.items.get(asset_id='b'),
+        )
+    ):
+        row.position = position
+        row.save()
+    specials = _make_playlist('Specials')
+    for asset_id in ('x', 'y', 'z'):
+        _add(menus, asset=Asset.objects.get(asset_id=asset_id))
+    _add(menus, child=specials)
+    for asset_id in ('s1', 's2', 's3'):
+        _add(specials, asset=Asset.objects.get(asset_id=asset_id))
+    return menus, specials
+
+
+def _orders(seeds: int = 60) -> set[tuple[str, ...]]:
+    """Every play order the first ``seeds`` seeds give."""
+    occurrences, _ = evaluate_playlist()
+    return {
+        tuple(o.asset.asset_id for o in play_order(occurrences, f'seed-{n}'))
+        for n in range(seeds)
+    }
+
+
+_ARRANGED = ('a', 'x', 'y', 'z', 's1', 's2', 's3', 'b')
+
+
+@pytest.mark.django_db
+def test_nothing_shuffles_unless_a_switch_is_on() -> None:
+    _shuffle_tree()
+    assert _orders() == {_ARRANGED}
+
+
+@pytest.mark.django_db
+def test_a_shuffled_playlist_moves_only_its_own_rows() -> None:
+    """Menus shuffles: its three assets and its sub-playlist change
+    places with each other. Enabled around it stays as arranged, and
+    the sub-playlist, which does not shuffle, stays together in its
+    own order."""
+    menus, _ = _shuffle_tree()
+    menus.shuffle = True
+    menus.save()
+
+    orders = _orders()
+    assert len(orders) > 1
+    for order in orders:
+        assert (order[0], order[-1]) == ('a', 'b')
+        inside = order[1:-1]
+        assert sorted(inside) == ['s1', 's2', 's3', 'x', 'y', 'z']
+        start = inside.index('s1')
+        assert inside[start : start + 3] == ('s1', 's2', 's3')
+    # The sub-playlist is one row of four: it turns up in every place.
+    assert {order[1:-1].index('s1') for order in orders} == {0, 1, 2, 3}
+
+
+@pytest.mark.django_db
+def test_a_shuffled_sub_playlist_leaves_its_parent_alone() -> None:
+    _, specials = _shuffle_tree()
+    specials.shuffle = True
+    specials.save()
+
+    orders = _orders()
+    assert len(orders) == 6
+    for order in orders:
+        assert order[:4] == ('a', 'x', 'y', 'z')
+        assert sorted(order[4:7]) == ['s1', 's2', 's3']
+        assert order[7] == 'b'
+
+
+@pytest.mark.django_db
+def test_shuffled_enabled_keeps_each_playlist_together() -> None:
+    """Enabled's switch is the device setting. On, the three rows of
+    Enabled (a, Menus, b) change places; Menus is one of them and
+    plays through in its own order wherever it lands."""
+    _shuffle_tree()
+    settings['shuffle_playlist'] = True
+
+    orders = _orders()
+    assert len(orders) == 6
+    block = ('x', 'y', 'z', 's1', 's2', 's3')
+    for order in orders:
+        start = order.index('x')
+        assert order[start : start + 6] == block
+        assert sorted(order[:start] + order[start + 6 :]) == ['a', 'b']
+
+
+@pytest.mark.django_db
+def test_every_level_can_shuffle_at_once() -> None:
+    menus, specials = _shuffle_tree()
+    settings['shuffle_playlist'] = True
+    for playlist in (menus, specials):
+        playlist.shuffle = True
+        playlist.save()
+
+    orders = _orders(200)
+    assert len(orders) > 100
+    for order in orders:
+        start = min(order.index(i) for i in _ARRANGED[1:-1])
+        inside = order[start : start + 6]
+        assert sorted(inside) == ['s1', 's2', 's3', 'x', 'y', 'z']
+        sub = min(inside.index(i) for i in ('s1', 's2', 's3'))
+        assert sorted(inside[sub : sub + 3]) == ['s1', 's2', 's3']
+
+
+@pytest.mark.django_db
+def test_one_seed_gives_one_order_and_a_new_row_slots_in() -> None:
+    """The viewer rebuilds the list in the middle of a play-through
+    (an edit, the 60 s tick) with the seed it already has. That must
+    not move the rows: the same seed gives the same order, and a row
+    added to a shuffled list lands somewhere among the others without
+    disturbing them."""
+    menus, _ = _shuffle_tree()
+    menus.shuffle = True
+    menus.save()
+
+    def order() -> list[str]:
+        occurrences, _ = evaluate_playlist()
+        return [o.asset.asset_id for o in play_order(occurrences, 'one')]
+
+    before = order()
+    assert order() == before
+
+    _remove_from_default(_make_asset('new'))
+    _add(menus, asset=Asset.objects.get(asset_id='new'))
+    after = order()
+    assert [i for i in after if i != 'new'] == before
+
+
+@pytest.mark.django_db
+def test_two_slots_of_one_asset_shuffle_as_two_rows() -> None:
+    asset = _make_asset('a')
+    _make_asset('b')
+    _add(get_default_playlist(), asset=asset)
+    settings['shuffle_playlist'] = True
+
+    assert _orders() == {
+        ('a', 'a', 'b'),
+        ('a', 'b', 'a'),
+        ('b', 'a', 'a'),
+    }
+
+
+def _pass(scheduler: Scheduler) -> list[str]:
+    """One play-through, as asset ids."""
+    played = []
+    for _ in range(len(scheduler.assets)):
+        asset = scheduler.get_next_asset()
+        assert asset is not None
+        played.append(asset['asset_id'])
+    return played
+
+
+@pytest.mark.django_db
+def test_each_pass_plays_everything_once_in_a_new_order() -> None:
+    """Shuffle draws a new order after every play-through, never
+    opens it with what just played, and every pass still holds each
+    slot exactly once."""
+    for n in range(6):
+        _make_asset(f'a{n}')
+    settings['shuffle_playlist'] = True
+    scheduler = Scheduler()
+
+    passes = [_pass(scheduler) for _ in range(40)]
+
+    assert all(sorted(p) == [f'a{n}' for n in range(6)] for p in passes)
+    assert len({tuple(p) for p in passes}) > 20
+    for earlier, later in itertools.pairwise(passes):
+        assert earlier[-1] != later[0]
+
+
+@pytest.mark.django_db
+def test_next_is_right_across_the_end_of_a_pass() -> None:
+    """The dashboard's "Next:" asks the viewer what comes next. While
+    the last slot of a pass plays, the next order is already drawn,
+    so the answer is the slot that really follows."""
+    for n in range(4):
+        _make_asset(f'a{n}')
+    settings['shuffle_playlist'] = True
+    scheduler = Scheduler()
+
+    scheduler.get_next_asset()
+    for _ in range(20):
+        promised = scheduler.peek_next_asset()
+        assert promised is not None
+        played = scheduler.get_next_asset()
+        assert played is not None
+        assert played['occurrence_id'] == promised['occurrence_id']
+
+
+@pytest.mark.django_db
+def test_only_the_shuffled_playlist_changes_between_passes() -> None:
+    menus, _ = _shuffle_tree()
+    menus.shuffle = True
+    menus.save()
+    scheduler = Scheduler()
+
+    passes = [_pass(scheduler) for _ in range(30)]
+
+    assert len({tuple(p) for p in passes}) > 10
+    for played in passes:
+        assert (played[0], played[-1]) == ('a', 'b')
+        assert sorted(played) == sorted(_ARRANGED)
+
+
+@pytest.mark.django_db
+def test_enabled_shuffle_switches_without_a_database_change() -> None:
+    """Enabled's switch lives in anthias.conf, so flipping it does not
+    touch the database the viewer watches. The viewer notices it on
+    the next slot all the same."""
+    for n in range(6):
+        _make_asset(f'a{n}')
+    scheduler = Scheduler()
+    arranged = [a['asset_id'] for a in scheduler.assets]
+    assert not any(a['shuffled'] for a in scheduler.assets)
+
+    settings['shuffle_playlist'] = True
+    scheduler.refresh_playlist()
+    assert all(a['shuffled'] for a in scheduler.assets)
+
+    settings['shuffle_playlist'] = False
+    scheduler.refresh_playlist()
+    assert [a['asset_id'] for a in scheduler.assets] == arranged
+
+
+@pytest.mark.django_db
+def test_rearranging_a_list_shows_at_once_beside_a_shuffled_one() -> None:
+    """With one playlist shuffled, moving rows in a list that is not
+    takes effect on the next rebuild, and the shuffled playlist keeps
+    the order it has for this pass."""
+    menus, _ = _shuffle_tree()
+    menus.shuffle = True
+    menus.save()
+    scheduler = Scheduler()
+    before = [a['asset_id'] for a in scheduler.assets]
+    assert (before[0], before[-1]) == ('a', 'b')
+
+    default = get_default_playlist()
+    first = PlaylistItem.objects.get(playlist=default, asset_id='a')
+    last = PlaylistItem.objects.get(playlist=default, asset_id='b')
+    first.position, last.position = last.position, first.position
+    first.save()
+    last.save()
+    scheduler.update_playlist()
+
+    after = [a['asset_id'] for a in scheduler.assets]
+    assert after == ['b', *before[1:-1], 'a']
+
+
+@pytest.mark.django_db
+def test_previous_at_the_end_of_a_pass_does_not_draw_a_new_order() -> None:
+    for n in range(4):
+        _make_asset(f'a{n}')
+    settings['shuffle_playlist'] = True
+    scheduler = Scheduler()
+    order = [a['occurrence_id'] for a in scheduler.assets]
+
+    scheduler.get_next_asset()
+    scheduler.reverse = True
+    back = scheduler.get_next_asset()
+
+    assert back is not None
+    assert back['occurrence_id'] == order[-1]
+    assert [a['occurrence_id'] for a in scheduler.assets] == order

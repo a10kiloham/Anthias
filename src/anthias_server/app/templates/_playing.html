@@ -67,7 +67,7 @@
       <div class="surface__header-left">
         <h2 id="sequence-title"><i class="ti ti-list-numbers mr-2" aria-hidden="true"></i>Sequence</h2>
         {% if shuffle %}
-        <span class="schedule-chip" title="Shuffle is on in Settings, so items play in a random order, not this one"><i class="ti ti-arrows-shuffle" aria-hidden="true"></i> Shuffled</span>
+        <span class="schedule-chip" title="Shuffle is on for Enabled, so these rows play in a random order, not this one. A playlist stays together."><i class="ti ti-arrows-shuffle" aria-hidden="true"></i> Shuffled</span>
         {% endif %}
       </div>
       <span class="surface__count">{{ sequence|length }} item{{ sequence|length|pluralize }}{% if sequence_seconds %} · {{ sequence_seconds|humanize_duration }}{% endif %}</span>

@@ -356,3 +356,46 @@ def test_insert_item_at_position(api_client: APIClient) -> None:
         'c',
         'b',
     ]
+
+
+@pytest.mark.django_db
+def test_playlist_shuffle_is_off_by_default_and_can_be_set(
+    api_client: APIClient,
+) -> None:
+    created = _create_playlist(api_client, 'Lobby')
+    assert created['shuffle'] is False
+    assert _create_playlist(api_client, 'Menus', shuffle=True)['shuffle']
+
+    response = api_client.patch(
+        reverse('api:playlist_detail_v2', args=[created['playlist_id']]),
+        data={'shuffle': True},
+        format='json',
+    )
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['shuffle'] is True
+    assert Playlist.objects.get(playlist_id=created['playlist_id']).shuffle
+
+
+@pytest.mark.django_db
+def test_default_playlist_shuffle_is_the_device_setting(
+    api_client: APIClient, _isolated_settings_conf: None
+) -> None:
+    """The Default playlist has no switch of its own: reading its
+    ``shuffle`` reads the device's ``shuffle_playlist`` setting and
+    writing it writes that setting, so the two cannot disagree."""
+    from anthias_server.settings import settings
+
+    default = get_default_playlist()
+    url = reverse('api:playlist_detail_v2', args=[default.playlist_id])
+    assert api_client.get(url).data['shuffle'] is False
+
+    response = api_client.patch(url, data={'shuffle': True}, format='json')
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.data['shuffle'] is True
+    assert settings['shuffle_playlist'] is True
+    default.refresh_from_db()
+    assert default.shuffle is False
+
+    settings['shuffle_playlist'] = False
+    assert api_client.get(url).data['shuffle'] is False

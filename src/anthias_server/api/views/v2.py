@@ -1,7 +1,6 @@
 import ipaddress
 import json
 import logging
-import secrets
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from os import getenv, statvfs
@@ -82,6 +81,7 @@ from anthias_server.app.helpers import (
     remove_default_assets,
     reorder_playlist_items,
     schedule_asset_occurrence,
+    set_shuffle,
 )
 from anthias_server.app.models import (
     Asset,
@@ -90,7 +90,11 @@ from anthias_server.app.models import (
     append_playlist_to_default,
     playlist_is_self_or_ancestor,
 )
-from anthias_server.app.playlist_eval import evaluate_playlist
+from anthias_server.app.playlist_eval import (
+    evaluate_playlist,
+    new_shuffle_seed,
+    play_order,
+)
 from anthias_server.lib import (
     diagnostics,
     management,
@@ -1006,9 +1010,6 @@ class DeviceSettingsViewV2(APIView):
             )
 
 
-_viewer_sysrandom = secrets.SystemRandom()
-
-
 def _evaluate_viewer_playlist(
     now: datetime,
 ) -> tuple[list[Asset], datetime | None]:
@@ -1016,20 +1017,17 @@ def _evaluate_viewer_playlist(
     Asset rows (so ``AssetSerializerV2`` can serialise them) instead
     of plain dicts.
 
-    Expansion, filtering and deadline computation are the shared
-    ``playlist_eval.evaluate_playlist`` (one copy for this shim and
-    the live Python-viewer path); only the shuffle is applied here.
-    The response stays a flat list of asset rows — an asset occurring
-    in several playlist slots simply appears once per active slot, in
-    play order, preserving the wire shape.
+    Expansion, filtering, shuffling and deadline computation are the
+    shared ``playlist_eval`` functions (one copy for this shim and the
+    live Python-viewer path). Each list that shuffles gets a new
+    random order on every call. The response stays a flat list of
+    asset rows — an asset occurring in several playlist slots simply
+    appears once per active slot, in play order, preserving the wire
+    shape.
     """
     occurrences, deadline = evaluate_playlist(now)
-    active_assets = [occurrence.asset for occurrence in occurrences]
-
-    if settings['shuffle_playlist']:
-        _viewer_sysrandom.shuffle(active_assets)
-
-    return active_assets, deadline
+    ordered = play_order(occurrences, new_shuffle_seed())
+    return [occurrence.asset for occurrence in ordered], deadline
 
 
 class ViewerPlaylistViewV2(APIView):
@@ -2036,7 +2034,12 @@ class PlaylistViewV2(APIView):
             instance=playlist, data=request.data, partial=True
         )
         serializer.is_valid(raise_exception=True)
-        for field, value in serializer.validated_data.items():
+        changes = dict(serializer.validated_data)
+        if playlist.is_default and 'shuffle' in changes:
+            # The Default playlist's shuffle switch is the device's
+            # ``shuffle_playlist`` setting, not a column of its own.
+            set_shuffle(playlist, changes.pop('shuffle'))
+        for field, value in changes.items():
             setattr(playlist, field, value)
         playlist.save()
         _nudge_viewer()

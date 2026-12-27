@@ -15,7 +15,7 @@
     <span class="asset-thumb asset-thumb--playlist"><i class="ti ti-playlist" aria-hidden="true"></i></span>
     <span class="playing-row__name">
       <span class="playing-row__title">{{ row.playlist.name }}</span>
-      <span class="playing-row__meta">Playlist · {{ row.count }} item{{ row.count|pluralize }}</span>
+      <span class="playing-row__meta">Playlist · {{ row.count }} item{{ row.count|pluralize }}{% if row.playlist.shuffle %} · <i class="ti ti-arrows-shuffle" aria-hidden="true"></i> shuffled{% endif %}</span>
     </span>
     {% if row.is_playing %}<span class="playing-chip playing-chip--now">Playing</span>{% elif row.is_next %}<span class="playing-chip">Next</span>{% endif %}
     {% if row.note %}<span class="schedule-chip schedule-chip--disabled">{{ row.note }}</span>{% endif %}

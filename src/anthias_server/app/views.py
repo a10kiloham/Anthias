@@ -3244,6 +3244,35 @@ def playlists_toggle_repeat(
 
 @authorized
 @require_http_methods(['POST'])
+def playlists_toggle_shuffle(
+    request: HttpRequest, playlist_id: str
+) -> HttpResponse:
+    """The shuffle button of Enabled (the Default playlist) and of
+    each playlist. ``on`` names the state the button asked for, so a
+    double click cannot switch it back; without it the switch flips."""
+    from anthias_server.app.helpers import set_shuffle
+    from anthias_server.app.models import Playlist
+    from anthias_server.app.playlist_eval import shuffles
+
+    toast: tuple[str, str] | None = None
+    playlist = Playlist.objects.filter(playlist_id=playlist_id).first()
+    if playlist is not None:
+        asked = request.POST.get('on')
+        on = asked == '1' if asked in ('0', '1') else not shuffles(playlist)
+        set_shuffle(playlist, on)
+        ViewerPublisher.get_instance().send_to_viewer('reload')
+        name = 'Enabled' if playlist.is_default else f'“{playlist.name}”'
+        toast = (
+            'success',
+            f'{name} plays in a random order'
+            if on
+            else f'{name} plays in the order shown',
+        )
+    return _playlists_response(request, toast=toast)
+
+
+@authorized
+@require_http_methods(['POST'])
 def playlists_schedule(request: HttpRequest, playlist_id: str) -> HttpResponse:
     """Save a playlist's settings panel: its name, and its window
     (day-of-week checkboxes and an optional time-of-day pair)."""
@@ -3358,6 +3387,7 @@ def playlist_add_asset(request: HttpRequest, playlist_id: str) -> HttpResponse:
 @authorized
 @require_http_methods(['POST'])
 def playlist_nest(request: HttpRequest, playlist_id: str) -> HttpResponse:
+    from anthias_server.app.helpers import nesting_refusal
     from anthias_server.app.models import (
         Playlist,
         PlaylistItem,
@@ -3391,6 +3421,9 @@ def playlist_nest(request: HttpRequest, playlist_id: str) -> HttpResponse:
             request,
             toast=('error', 'Nesting that playlist here would create a loop'),
         )
+    refusal = nesting_refusal(child, parent)
+    if refusal:
+        return _playlists_response(request, toast=('error', refusal))
     # A Default-playlist slot just means "top-level Schedule row" —
     # nesting under a real parent is a move, not a second parent.
     if existing_parent_item is not None:
@@ -3525,6 +3558,30 @@ def _item_count(count: int) -> str:
     return f'{count} item{"" if count == 1 else "s"}'
 
 
+def _added_toast(
+    asset_ids: list[str], target: Any, count: int, where: str
+) -> str:
+    """What an add answers with.
+
+    A single asset is named, and when the list already held it the
+    answer says how often it is there now. The same asset may be in a
+    list several times, so a repeat is allowed, but a second tap on +
+    by accident must not read like the first.
+    """
+    from anthias_server.app.models import Asset
+
+    if count != 1 or len(set(asset_ids)) != 1:
+        return f'Added {_item_count(count)} to {where}'
+    asset = Asset.objects.filter(asset_id=asset_ids[0]).first()
+    name = (asset.name if asset is not None else '') or 'the asset'
+    times = target.items.filter(asset_id=asset_ids[0]).count()
+    if times > 1:
+        return (
+            f'Added “{name}” to {where} again: it is there {times} times now'
+        )
+    return f'Added “{name}” to {where}'
+
+
 @authorized
 @require_http_methods(['POST'])
 def playlist_items_action(request: HttpRequest) -> HttpResponse:
@@ -3587,7 +3644,7 @@ def playlist_items_action(request: HttpRequest) -> HttpResponse:
             count, skipped = add_assets_to_playlist(
                 asset_ids, target, before_item_id=before_item_id
             )
-            done = f'Added {_item_count(count)} to {where}'
+            done = _added_toast(asset_ids, target, count, where)
             if not count and not skipped:
                 skipped.append('Nothing to add')
         else:

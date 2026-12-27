@@ -136,7 +136,28 @@ function post(url: string | undefined, values: Record<string, string>): void {
   })
 }
 
+// A playlist something is being put into is opened, with the playlist
+// it sits in, so that after the swap the operator sees where the rows
+// went. Enabled has no card: it is always in view.
+function openList(playlistId: string): void {
+  const root = board()
+  if (!root || !playlistId || playlistId === root.dataset.enabledId) return
+  let list =
+    Array.from(
+      root.querySelectorAll<HTMLElement>('ul.playlist-items[data-playlist-id]'),
+    ).find((el) => el.dataset.playlistId === playlistId) ?? null
+  while (list && list.dataset.playlistId !== root.dataset.enabledId) {
+    if (list.dataset.playlistId) toggled.add(list.dataset.playlistId)
+    list =
+      list.parentElement?.closest<HTMLElement>(
+        'ul.playlist-items[data-playlist-id]',
+      ) ?? null
+  }
+  saveOpen()
+}
+
 function postItems(values: Record<string, string>): void {
+  openList(values.target_playlist_id ?? '')
   post(board()?.dataset.itemsUrl, values)
 }
 
@@ -163,8 +184,7 @@ function isCard(row: HTMLElement): boolean {
 
 function rowId(row: HTMLElement): string {
   return (
-    (kindOf(row) === 'library' ? row.dataset.assetId : row.dataset.itemId) ??
-    ''
+    (kindOf(row) === 'library' ? row.dataset.assetId : row.dataset.itemId) ?? ''
   )
 }
 
@@ -397,22 +417,49 @@ export function boardBulk(action: string, target = ''): void {
 //   All assets        remove the slots    rearrange the library
 //   Playlists (bare)  a sub-playlist      -
 //                     becomes top-level
+//
+// Playlists nest one level deep: Enabled takes any playlist, a
+// playlist takes playlists that hold none themselves, and a
+// sub-playlist takes assets only. The server enforces the same rule
+// (helpers.nesting_refusal); here it decides where a drop is offered.
 
 export type DragSource = {
   kind: 'items' | 'assets'
   // Slots only: what the dragged rows are.
   hasAssetSlot: boolean
   hasPlaylist: boolean
+  // One of the dragged playlists holds a playlist itself.
+  holdsPlaylists: boolean
+  // The list every dragged row sits in, '' when they come from
+  // several lists (or from the Playlists section).
+  home: string
   // A top-level playlist dragged by its card.
   fromCard: boolean
 }
 
+// What playlists a list takes: any (Enabled), flat ones (a top-level
+// playlist) or none (a sub-playlist).
+export type Nest = 'any' | 'flat' | 'none'
+
 export type Zone =
-  | { type: 'list'; playlistId: string }
+  | { type: 'list'; playlistId: string; nest: Nest }
   | { type: 'library' }
   | { type: 'playlists' }
 
 export type DropAction = 'place' | 'add' | 'remove' | 'library-order' | null
+
+// Why a dragged playlist may not land in `zone`, in words for the
+// operator, or '' when it may. Moving a playlist about inside the
+// list it is already in is always fine.
+export function nestRefusal(source: DragSource, zone: Zone): string {
+  if (source.kind !== 'items' || !source.hasPlaylist) return ''
+  if (zone.type !== 'list' || zone.nest === 'any') return ''
+  if (zone.playlistId === source.home) return ''
+  if (zone.nest === 'none') return 'A sub-playlist holds assets only'
+  return source.holdsPlaylists
+    ? 'It holds a playlist, so it cannot go inside one'
+    : ''
+}
 
 // What dropping `source` on `zone` does, or null where it does nothing.
 export function dropAction(source: DragSource, zone: Zone): DropAction {
@@ -421,7 +468,7 @@ export function dropAction(source: DragSource, zone: Zone): DropAction {
     if (zone.type === 'library') return 'library-order'
     return null
   }
-  if (zone.type === 'list') return 'place'
+  if (zone.type === 'list') return nestRefusal(source, zone) ? null : 'place'
   if (zone.type === 'library') return source.hasAssetSlot ? 'remove' : null
   // Dropping a card back on its own section is a change of mind, not
   // a request to switch the playlist off.
@@ -466,6 +513,9 @@ let dragPoint: DropPoint | null = null
 let dragGhost: HTMLElement | null = null
 let dragLine: HTMLElement | null = null
 let dragName = ''
+// Set while the pointer is over a list that refuses the dragged
+// playlist, so the label by the pointer can say why.
+let dragWhyNot = ''
 let dragY = 0
 let scrollTimer = 0
 let hoverTimer = 0
@@ -490,9 +540,18 @@ function nextFreeId(row: HTMLElement): string | null {
   return null
 }
 
+function nestOf(el: HTMLElement): Nest {
+  const nest = el.dataset.nest
+  return nest === 'flat' || nest === 'none' ? nest : 'any'
+}
+
 function zoneOfList(list: HTMLElement): Zone | null {
   if (list.dataset.playlistId) {
-    return { type: 'list', playlistId: list.dataset.playlistId }
+    return {
+      type: 'list',
+      playlistId: list.dataset.playlistId,
+      nest: nestOf(list),
+    }
   }
   if (list.dataset.list === 'library') return { type: 'library' }
   if (list.dataset.list === 'playlists') return { type: 'playlists' }
@@ -503,7 +562,15 @@ function sectionOf(el: Element): HTMLElement | null {
   return el.closest<HTMLElement>('.board-section')
 }
 
+// dropAction, remembering why a playlist was refused.
+function actionAt(source: DragSource, zone: Zone): DropAction {
+  const action = dropAction(source, zone)
+  if (!action) dragWhyNot = nestRefusal(source, zone)
+  return action
+}
+
 function pointAt(x: number, y: number): DropPoint | null {
+  dragWhyNot = ''
   const el = document.elementFromPoint(x, y)
   const root = board()
   const source = dragSource
@@ -516,9 +583,6 @@ function pointAt(x: number, y: number): DropPoint | null {
   // parent.
   const head = el.closest<HTMLElement>('[data-drop-into]')
   if (head && head.dataset.dropInto) {
-    const zone: Zone = { type: 'list', playlistId: head.dataset.dropInto }
-    const action = dropAction(source, zone)
-    if (!action) return null
     const rect = head.getBoundingClientRect()
     const holder = rowOf(head)
     const list = holder?.parentElement
@@ -528,6 +592,11 @@ function pointAt(x: number, y: number): DropPoint | null {
       list.dataset.playlistId &&
       y < rect.top + rect.height * 0.28
     ) {
+      // The parent's list is where this lands, so it is the parent
+      // that has to take what is dragged.
+      const parent = zoneOfList(list)
+      const action = parent ? actionAt(source, parent) : null
+      if (!action) return null
       return {
         action,
         playlistId: list.dataset.playlistId,
@@ -537,6 +606,13 @@ function pointAt(x: number, y: number): DropPoint | null {
         y: rect.top,
       }
     }
+    const zone: Zone = {
+      type: 'list',
+      playlistId: head.dataset.dropInto,
+      nest: nestOf(head),
+    }
+    const action = actionAt(source, zone)
+    if (!action) return null
     return {
       action,
       playlistId: zone.playlistId,
@@ -554,7 +630,7 @@ function pointAt(x: number, y: number): DropPoint | null {
       : el.closest<HTMLElement>('ul.playlist-items')
   if (list) {
     const zone = zoneOfList(list)
-    const action = zone ? dropAction(source, zone) : null
+    const action = zone ? actionAt(source, zone) : null
     if (!zone || !action) return null
     if (action === 'remove') {
       return {
@@ -618,6 +694,7 @@ function clearHover(): void {
 }
 
 function ghostText(point: DropPoint | null, copy: boolean): string {
+  if (!point && dragWhyNot) return dragWhyNot
   if (point?.action === 'remove') return `Remove ${dragName}`
   if (point?.action === 'add' || (point?.action === 'place' && copy)) {
     return `+ ${dragName}`
@@ -739,11 +816,9 @@ function onDragUp(ev: PointerEvent): void {
     postItems({ action: 'remove', item_ids: ids.join(',') })
   } else {
     post(board()?.dataset.libraryOrderUrl, {
-      ids: planLibraryOrder(
-        libraryRows().map(rowId),
-        ids,
-        point.beforeId,
-      ).join(','),
+      ids: planLibraryOrder(libraryRows().map(rowId), ids, point.beforeId).join(
+        ',',
+      ),
     })
   }
 }
@@ -771,6 +846,8 @@ function onHandleDown(ev: PointerEvent): void {
       kind: 'assets',
       hasAssetSlot: false,
       hasPlaylist: false,
+      holdsPlaylists: false,
+      home: '',
       fromCard: false,
     }
   } else {
@@ -783,10 +860,15 @@ function onHandleDown(ev: PointerEvent): void {
     dragRows = picked.filter(
       (r) => !picked.some((other) => other !== r && other.contains(r)),
     )
+    const homes = new Set(
+      dragRows.map((r) => r.parentElement?.dataset.playlistId ?? ''),
+    )
     dragSource = {
       kind: 'items',
       hasAssetSlot: dragRows.some((r) => kindOf(r) === 'asset'),
       hasPlaylist: dragRows.some((r) => kindOf(r) === 'playlist'),
+      holdsPlaylists: dragRows.some((r) => r.dataset.hasPlaylists === 'true'),
+      home: homes.size === 1 ? [...homes][0] : '',
       fromCard: dragRows.some(isCard),
     }
   }
@@ -888,6 +970,33 @@ function onOpenPlaylistClick(ev: MouseEvent): void {
   revealPlaylist(link.dataset.openPlaylist, true)
 }
 
+// ---------------------------------------------------------------------------
+// A background refresh that comes back late.
+//
+// The 10 s poll is only sent while the tables are idle, but its
+// answer can arrive after the operator has started a drag or begun
+// typing. Swapping it in then would pull the rows out from under the
+// drag (which ended it without a word) or eat the half-typed value,
+// so the answer is dropped: the next poll brings the current state.
+// The operator's own changes are POSTs and are always swapped in.
+
+interface HtmxSwapDetail {
+  requestConfig?: { verb?: string }
+  target?: Element | null
+  shouldSwap?: boolean
+}
+
+export function holdLateRefresh(detail: HtmxSwapDetail): void {
+  const verb = (detail.requestConfig?.verb ?? 'get').toLowerCase()
+  if (
+    verb === 'get' &&
+    detail.target?.id === 'asset-table' &&
+    !assetBoardIdle()
+  ) {
+    detail.shouldSwap = false
+  }
+}
+
 // The playlist the create form just made, until the swap that brings
 // its card in has settled. The server names it in the response's
 // HX-Trigger header (`playlist-created`), which htmx dispatches before
@@ -920,6 +1029,9 @@ export function bootBoard(): void {
     const form = document.getElementById('playlist-create-form')
     if (form instanceof HTMLFormElement) form.reset()
   })
+  document.body.addEventListener('htmx:beforeSwap', (ev) =>
+    holdLateRefresh((ev as CustomEvent<HtmxSwapDetail>).detail ?? {}),
+  )
   document.body.addEventListener('htmx:afterSwap', () => {
     if (dragging) endDrag()
     syncSelection()

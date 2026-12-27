@@ -44,6 +44,7 @@ from anthias_server.app.models import (
     validate_allowed_sites,
     validate_asset_headers,
 )
+from anthias_server.app.playlist_eval import shuffles
 from anthias_server.django_project.settings import is_valid_time_zone
 from anthias_server.lib import display_power
 
@@ -900,7 +901,15 @@ class PlaylistItemSerializerV2(ModelSerializer[PlaylistItem]):
 class PlaylistSerializerV2(ModelSerializer[Playlist]):
     play_days = SerializerMethodField()
     parent_id = SerializerMethodField()
+    shuffle = SerializerMethodField()
     items = PlaylistItemSerializerV2(many=True, read_only=True)
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_shuffle(self, obj: Playlist) -> bool:
+        # The Default playlist's switch is the device's
+        # ``shuffle_playlist`` setting; every other playlist has its
+        # own. Either way this is what the player acts on.
+        return shuffles(obj)
 
     @extend_schema_field({'type': 'array', 'items': {'type': 'integer'}})
     def get_play_days(self, obj: Playlist) -> list[int]:
@@ -919,6 +928,7 @@ class PlaylistSerializerV2(ModelSerializer[Playlist]):
             'name',
             'is_enabled',
             'repeat',
+            'shuffle',
             'is_default',
             'position',
             'start_date',
@@ -941,6 +951,9 @@ class CreatePlaylistSerializerV2(Serializer[Any]):
     # Playlists repeat (loop) by default; repeat=False plays the
     # content through once per activation window.
     repeat = BooleanField(required=False, default=True)
+    # Play the playlist's own rows in a random order. A playlist
+    # inside it stays together and follows its own switch.
+    shuffle = BooleanField(required=False, default=False)
     start_date = DateTimeField(
         default_timezone=UTC, required=False, allow_null=True
     )
@@ -971,6 +984,7 @@ class UpdatePlaylistSerializerV2(CreatePlaylistSerializerV2):
     name = CharField(required=False)
     is_enabled = BooleanField(required=False)
     repeat = BooleanField(required=False)
+    shuffle = BooleanField(required=False)
     position = IntegerField(required=False)
 
     def validate(self, data: dict[str, Any]) -> dict[str, Any]:

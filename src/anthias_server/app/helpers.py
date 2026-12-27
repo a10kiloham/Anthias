@@ -275,6 +275,16 @@ def reorder_playlist_items(playlist: Playlist, ordered_ids: list[int]) -> None:
         PlaylistItem.objects.bulk_update(changed, ['position'])
 
 
+# How deep the Assets page lets playlists nest: Enabled (the Default
+# playlist, level 1) holds playlists (level 2), a playlist holds
+# sub-playlists (level 3), and a sub-playlist holds assets only: one
+# level of playlist inside playlist, which an operator can still read
+# on the page. The evaluator and the API accept more
+# (MAX_PLAYLIST_DEPTH); a deeper tree made there still renders, plays
+# and can be taken apart here.
+SUB_PLAYLIST_LEVEL = 3
+
+
 def _playlist_level(playlist: Playlist) -> int:
     """How many playlists deep ``playlist`` sits, the root being 1."""
     level = 1
@@ -339,6 +349,48 @@ def _renumber(playlist: Playlist, sequence: list[PlaylistItem]) -> None:
         _sync_play_order_from_default()
 
 
+def set_shuffle(playlist: Playlist, on: bool) -> None:
+    """Switch a list's shuffle on or off.
+
+    A playlist keeps its own switch. The Default playlist (Enabled)
+    has none of its own: its switch is the device's
+    ``shuffle_playlist`` setting (``playlist_eval.shuffles``), so this
+    and Settings and ``/api/v2/device_settings`` all move the same one.
+    """
+    if playlist.is_default:
+        # Same order as the device-settings API: pick up a change made
+        # to anthias.conf from outside before writing it back whole.
+        settings.load()
+        settings['shuffle_playlist'] = on
+        settings.save()
+    else:
+        playlist.shuffle = on
+        playlist.save(update_fields=['shuffle'])
+
+
+def nesting_refusal(child: Playlist, target: Playlist) -> str | None:
+    """Why ``child`` may not be put inside ``target``, or None.
+
+    Playlists nest one level deep (``SUB_PLAYLIST_LEVEL``): a
+    sub-playlist holds assets only, and a playlist that holds one
+    cannot itself go inside another. Enabled takes any playlist.
+    """
+    level = _playlist_level(target)
+    if level <= 1:
+        return None
+    if level >= SUB_PLAYLIST_LEVEL:
+        return (
+            f'“{target.name}” is inside a playlist, so it cannot hold '
+            'another playlist'
+        )
+    if _playlist_height(child) > 1:
+        return (
+            f'“{child.name}” holds a playlist, so it cannot go inside '
+            'another one'
+        )
+    return None
+
+
 def place_playlist_items(
     item_ids: list[int],
     target: Playlist,
@@ -356,8 +408,11 @@ def place_playlist_items(
     A copy is another occurrence of the same asset: no file is cloned.
     Playlists have one parent, so a playlist row can be moved but not
     copied, and it is refused where it would sit inside itself or
-    below ``MAX_PLAYLIST_DEPTH``. Returns how many items were placed
-    and one sentence for each item that was skipped.
+    more than one level deep (``SUB_PLAYLIST_LEVEL``): not inside a
+    sub-playlist, and not inside any playlist while it holds one
+    itself. Reordering it where it is, and moving it up into Enabled,
+    are always allowed. Returns how many items were placed and one
+    sentence for each item that was skipped.
     """
     found = {
         item.id: item
@@ -367,7 +422,6 @@ def place_playlist_items(
     }
     skipped: list[str] = []
     accepted: list[PlaylistItem] = []
-    target_level = _playlist_level(target)
     for item_id in dict.fromkeys(item_ids):
         item = found.get(item_id)
         if item is None:
@@ -383,8 +437,15 @@ def place_playlist_items(
             if playlist_is_self_or_ancestor(child, target):
                 skipped.append(f'“{child.name}” cannot go inside itself')
                 continue
-            if target_level + _playlist_height(child) > MAX_PLAYLIST_DEPTH:
-                skipped.append(f'“{child.name}” would be nested too deep')
+            # Reordering a playlist where it already is never makes
+            # the tree deeper, so it is not checked.
+            refusal = (
+                nesting_refusal(child, target)
+                if item.playlist_id != target.playlist_id
+                else None
+            )
+            if refusal:
+                skipped.append(refusal)
                 continue
         accepted.append(item)
     if not accepted:

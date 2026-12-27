@@ -6,7 +6,8 @@
    Enabled and keeps it. {% endcomment %}
 {% with playlist=entry.child.playlist %}
 <li class="playlist-row slot-row playlist-ref"
-    data-item-id="{{ entry.item.id }}" data-kind="playlist" data-playlist="{{ playlist.playlist_id }}">
+    data-item-id="{{ entry.item.id }}" data-kind="playlist" data-playlist="{{ playlist.playlist_id }}"
+    {% if entry.child.has_playlists %}data-has-playlists="true"{% endif %}>
   <div class="playlist-row__line">
     <button type="button" class="drag-handle" data-drag-handle
             title="Drag to move. Arrow keys reorder."
@@ -21,6 +22,9 @@
          data-open-playlist="{{ playlist.playlist_id }}"
          title="Show what is in this playlist">{{ playlist.name }}</a>
       <span class="schedule-chip schedule-chip--all">Playlist · {{ entry.child.entries|length }} item{{ entry.child.entries|length|pluralize }}</span>
+      {% if playlist.shuffle %}
+      <span class="schedule-chip schedule-chip--time" title="Its items play in a random order"><i class="ti ti-arrows-shuffle" aria-hidden="true"></i> Shuffled</span>
+      {% endif %}
       {% if not playlist.repeat %}
       <span class="schedule-chip schedule-chip--time" title="Plays its content once per schedule window"><i class="ti ti-repeat-off" aria-hidden="true"></i> Play once</span>
       {% endif %}

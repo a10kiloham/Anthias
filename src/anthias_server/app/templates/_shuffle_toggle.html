@@ -1,0 +1,24 @@
+{% comment %} The shuffle switch of one list: Enabled, a playlist or a
+   sub-playlist. Each list has its own, so a playlist inside a
+   shuffled list stays together and follows its own switch. Expects
+   `playlist_id`, `on` (is it shuffled now), `label` (what to call the
+   list) and `compact` (icon only, for a playlist's header).
+
+   The form names the state it asks for, so a double click cannot
+   switch it back, and the button lights up on the click itself: the
+   answer swaps the whole board a moment later. {% endcomment %}
+<form method="post" class="inline m-0"
+      action="{% url 'anthias_app:playlists_toggle_shuffle' playlist_id %}"
+      hx-post="{% url 'anthias_app:playlists_toggle_shuffle' playlist_id %}"
+      hx-target="#asset-table" hx-swap="outerHTML">
+  {% csrf_token %}
+  <input type="hidden" name="on" value="{% if on %}0{% else %}1{% endif %}">
+  <button type="submit"
+          class="app-btn {% if compact %}app-btn-icon{% else %}app-btn-light app-btn-pill{% endif %} shuffle-toggle"
+          aria-pressed="{% if on %}true{% else %}false{% endif %}"
+          onclick="this.setAttribute('aria-pressed', this.getAttribute('aria-pressed') === 'true' ? 'false' : 'true')"
+          title="{% if on %}Shuffle is on: {{ label }} plays in a random order. Press to play it in the order shown.{% else %}Shuffle: play {{ label }} in a random order{% endif %}"
+          aria-label="Shuffle {{ label }}">
+    <i class="ti ti-arrows-shuffle" aria-hidden="true"></i>{% if not compact %}<span>Shuffle</span>{% endif %}
+  </button>
+</form>

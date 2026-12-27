@@ -140,7 +140,7 @@ def _bare(asset: dict[str, Any] | None) -> dict[str, Any] | None:
     return {
         k: v
         for k, v in asset.items()
-        if k not in ('occurrence_id', 'no_repeat_playlist_ids')
+        if k not in ('occurrence_id', 'no_repeat_playlist_ids', 'shuffled')
     }
 
 

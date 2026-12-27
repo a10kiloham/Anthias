@@ -1,5 +1,4 @@
 import logging
-import secrets
 from datetime import datetime
 from os import path
 from typing import Any
@@ -11,6 +10,8 @@ from anthias_server.app.playlist_eval import (
     WINDOWED_DEADLINE_CAP_SECONDS,
     Occurrence,
     evaluate_playlist,
+    new_shuffle_seed,
+    play_order,
 )
 from anthias_server.settings import settings
 
@@ -26,7 +27,9 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_sysrandom = secrets.SystemRandom()
+# A new random order is drawn this many times at most, to find one
+# that does not open with the asset that just played.
+_RESHUFFLE_TRIES = 8
 
 
 def get_specific_asset(asset_id: str) -> dict[str, Any] | None:
@@ -55,11 +58,14 @@ def _occurrence_to_dict(occurrence: Occurrence) -> dict[str, Any]:
 
     ``occurrence_id`` (not ``asset_id``) is the playlist-slot identity:
     the same asset can appear several times in the flattened list, and
-    the shuffle membership guard needs to tell those slots apart.
+    the Scheduler's cursor needs to tell those slots apart.
     """
     result = _asset_to_dict(occurrence.asset)
     result['occurrence_id'] = occurrence.occurrence_id
     result['no_repeat_playlist_ids'] = occurrence.no_repeat_playlist_ids
+    # True when a list this slot sits in shuffles: the Scheduler draws
+    # a new order after each play-through that has one of these.
+    result['shuffled'] = occurrence.shuffled
     # Per-slot duration/loops overrides (null = inherit). ``metadata``
     # is copied first: the dict comes straight off the shared Asset row,
     # and two occurrences of one asset must not cross-contaminate.
@@ -78,22 +84,31 @@ def _occurrence_to_dict(occurrence: Occurrence) -> dict[str, Any]:
     return result
 
 
-def generate_asset_list() -> tuple[list[dict[str, Any]], datetime | None]:
+def _in_play_order(
+    occurrences: list[Occurrence], seed: str
+) -> list[dict[str, Any]]:
+    return [_occurrence_to_dict(o) for o in play_order(occurrences, seed)]
+
+
+def generate_asset_list(
+    seed: str | None = None,
+) -> tuple[list[dict[str, Any]], datetime | None]:
     """Build the playlist plus a deadline for the next re-evaluation.
 
-    Expansion, filtering and deadline computation live in the shared
-    ``anthias_server.app.playlist_eval`` module (one copy for this
-    live path and the ``GET /api/v2/viewer/playlist`` shim); this
-    wrapper converts the occurrences to the plain dicts the viewer
-    consumes and applies the device shuffle setting.
+    Expansion, filtering, shuffling and deadline computation live in
+    the shared ``anthias_server.app.playlist_eval`` module (one copy
+    for this live path and the ``GET /api/v2/viewer/playlist`` shim);
+    this wrapper converts the occurrences to the plain dicts the
+    viewer consumes.
+
+    ``seed`` fixes the order of every list that shuffles: the same
+    seed gives the same order. Without one the order is new on every
+    call.
     """
     logger.info('Generating asset-list...')
 
     occurrences, deadline = evaluate_playlist(timezone.now())
-    playlist = [_occurrence_to_dict(o) for o in occurrences]
-
-    if settings['shuffle_playlist']:
-        _sysrandom.shuffle(playlist)
+    playlist = _in_play_order(occurrences, seed or new_shuffle_seed())
 
     logger.debug(
         'generate_asset_list: %d occurrences, deadline %s',
@@ -120,6 +135,15 @@ class Scheduler:
         self.index: int = 0
         self.reverse: bool = False
         self.last_update_db_mtime: float = 0
+        # Shuffle. One seed lasts a play-through, so the random order
+        # holds still while the list is rebuilt in the middle of it.
+        # ``_shuffled``: some list in the rotation shuffles.
+        # ``_device_shuffle``: the device setting (Enabled's switch) as
+        # of the last build; it lives in anthias.conf, so changing it
+        # does not move the database's mtime.
+        self._shuffle_seed: str = new_shuffle_seed()
+        self._shuffled: bool = False
+        self._device_shuffle: bool = False
         # Play-once bookkeeping for repeat=False playlists. Runtime
         # state, deliberately not persisted: a viewer restart starts a
         # fresh play-through, matching how shuffle order and playlist
@@ -203,16 +227,18 @@ class Scheduler:
         # resets the play-once state — that IS the semantics of a
         # non-repeating playlist with nothing else scheduled.
         current_asset: dict[str, Any] | None = None
+        went_back = False
         for _ in range(len(self.assets)):
             if self.reverse:
                 idx = (self.index - 2) % len(self.assets)
                 self.index = (self.index - 1) % len(self.assets)
                 self.reverse = False
+                went_back = True
             else:
                 idx = self.index
                 self.index = (self.index + 1) % len(self.assets)
 
-            if settings['shuffle_playlist'] and self.index == 0:
+            if self._shuffled and self.index == 0:
                 self.counter += 1
 
             candidate = self.assets[idx]
@@ -239,6 +265,17 @@ class Scheduler:
         self._mark_played(current_asset)
         self.current_asset_id = current_asset.get('asset_id')
         self.current_occurrence_id = current_asset.get('occurrence_id')
+
+        if (
+            self._shuffled
+            and self.index == 0
+            and not went_back
+            and len(self.assets) > 1
+        ):
+            # That was the last slot of the play-through. Draw the next
+            # order now and not when the next slot is asked for, so
+            # the dashboard's "Next:" is right while this one plays.
+            self.update_playlist(allow_reshuffle=True)
         return current_asset
 
     def peek_next_asset(self) -> dict[str, Any] | None:
@@ -248,9 +285,9 @@ class Scheduler:
         the Redis subscriber thread, so it only *reads* — no playlist
         refresh, no index mutation, no played-out bookkeeping. Honours
         an operator jump (``extra_asset``) and skips played-out
-        occurrences; a reshuffle or deadline refresh landing between
-        this peek and the real call can still change the answer, and
-        the legend simply repaints on the next poll.
+        occurrences; an edit or deadline refresh landing between this
+        peek and the real call can still change the answer, and the
+        legend simply repaints on the next poll.
         """
         if self.extra_asset is not None:
             asset = get_specific_asset(self.extra_asset)
@@ -281,43 +318,60 @@ class Scheduler:
         if self.get_db_mtime() > self.last_update_db_mtime:
             logger.debug('updating playlist due to database modification')
             self.update_playlist()
-        elif settings['shuffle_playlist'] and self.counter >= 5:
-            # End-of-cycle reshuffle: the current play-through is over,
-            # so it's safe to take the freshly shuffled order.
-            self.update_playlist(allow_reshuffle=True)
+        elif bool(settings['shuffle_playlist']) != self._device_shuffle:
+            logger.debug('updating playlist: Enabled shuffle switched')
+            self.update_playlist()
         elif self.deadline and self.deadline <= time_cur:
             self.update_playlist()
 
+    def _draw_new_order(
+        self,
+    ) -> tuple[list[dict[str, Any]], datetime | None]:
+        """The rotation under a new seed: the order for the next
+        play-through. Seeds are drawn until the order does not open
+        with the asset that just played (it closed the last one), so
+        shuffle does not show the same thing twice in a row."""
+        occurrences, deadline = evaluate_playlist(timezone.now())
+        assets: list[dict[str, Any]] = []
+        for _ in range(_RESHUFFLE_TRIES):
+            self._shuffle_seed = new_shuffle_seed()
+            assets = _in_play_order(occurrences, self._shuffle_seed)
+            if (
+                len(assets) < 2
+                or assets[0].get('asset_id') != self.current_asset_id
+            ):
+                break
+        return assets, deadline
+
     def update_playlist(self, *, allow_reshuffle: bool = False) -> None:
+        """Rebuild the rotation from the database.
+
+        Lists that shuffle keep their order (it follows the seed), so
+        this is safe in the middle of a play-through. With
+        ``allow_reshuffle`` a new order is drawn and played from the
+        top: ``get_next_asset`` asks for that after the last slot of a
+        play-through.
+        """
         logger.debug('update_playlist')
         self.last_update_db_mtime = self.get_db_mtime()
-        (new_assets, new_deadline) = generate_asset_list()
+        self._device_shuffle = bool(settings['shuffle_playlist'])
+        if allow_reshuffle:
+            (new_assets, new_deadline) = self._draw_new_order()
+        else:
+            (new_assets, new_deadline) = generate_asset_list(
+                self._shuffle_seed
+            )
         self._sync_play_once_state(new_assets)
+        self._shuffled = any(a.get('shuffled') for a in new_assets)
 
-        if settings['shuffle_playlist'] and not allow_reshuffle:
-            # generate_asset_list() reshuffles on every call, so list
-            # equality would always fail and disrupt the play-through
-            # whenever the cap-driven refresh fires (~60s for windowed
-            # assets). Compare by membership only here; legitimate
-            # reshuffles (end-of-cycle, counter >= 5) opt in via
-            # allow_reshuffle. Keyed on occurrence_id, not asset_id:
-            # the same asset can hold several slots in the flattened
-            # playlist, and each slot is its own membership entry.
-            current_ids = sorted(a['occurrence_id'] for a in self.assets)
-            new_ids = sorted(a['occurrence_id'] for a in new_assets)
-            if current_ids == new_ids:
-                # Membership unchanged: preserve current order, but
-                # refresh each dict so DB-driven field edits (duration,
-                # uri, etc.) take effect on the next get_next_asset().
-                new_by_id = {a['occurrence_id']: a for a in new_assets}
-                self.assets = [
-                    new_by_id[a['occurrence_id']] for a in self.assets
-                ]
-                self.deadline = new_deadline
-                return
-        elif new_assets == self.assets and new_deadline == self.deadline:
-            # Shuffle off: list equality is meaningful, so a no-op
-            # refresh shouldn't disturb the current play-through.
+        if allow_reshuffle:
+            self.assets, self.deadline = new_assets, new_deadline
+            self.index = 0
+            return
+        if new_assets == self.assets:
+            # Nothing about the rotation changed, so the play-through
+            # goes on undisturbed; only the deadline can have moved.
+            self.deadline = new_deadline
             return
 
         # ``self.index`` points at the slot due to play *next*. Remember
