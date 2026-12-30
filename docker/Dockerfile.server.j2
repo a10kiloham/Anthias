@@ -35,13 +35,15 @@ COPY ./src/anthias_server/app/static/sass/*.scss \
 COPY ./src/anthias_server/app/static/src/ \
     /app/src/anthias_server/app/static/src/
 # Tailwind v4 reads `@source` directives from tailwind.css, which
-# point at ../../templates/**/*.html. Without the template tree in
-# the builder context the JIT scan finds zero class strings and emits
-# an almost-empty utility CSS — dev/test work because they share the
-# host bind-mount, but the production image would ship unstyled.
-# Copy the templates in before running the build.
+# point at ../../templates/**/*.html and ../../../controller/templates/**/*.html.
+# Without both template trees in the builder context the JIT scan misses
+# their class strings (e.g. text-right on the Screens table) — dev/test
+# work because they share the host bind-mount, but the production image
+# would ship missing utilities. Copy the templates in before building.
 COPY ./src/anthias_server/app/templates/ \
     /app/src/anthias_server/app/templates/
+COPY ./src/anthias_server/controller/templates/ \
+    /app/src/anthias_server/controller/templates/
 RUN bun run build
 
 {% endif %}

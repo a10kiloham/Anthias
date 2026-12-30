@@ -29,7 +29,7 @@
     </div>
     <div class="page-header-bar__actions">
       <button type="button" id="add-asset-button" class="app-btn app-btn-primary app-btn-pill" @click="openAdd()">
-        <i class="ti ti-plus"></i><span>Add Asset</span>
+        <i class="ti ti-plus"></i><span>Add asset</span>
       </button>
     </div>
   </div>
@@ -119,24 +119,19 @@
     x-cloak
     aria-hidden="true"
   >
-    {% comment %} Two states, because a batch already in flight owns the
-       progress UI and dropFiles() will not start a second one over it.
-       Saying "Drop to upload" then quietly discarding the file is the
-       one thing an overlay like this must never do, so mid-batch it
-       says what will actually happen instead. The drop is still taken
-       far enough to reopen the modal, which is where the running
-       upload can be seen.
-    {% endcomment %}
+    {% comment %} Two states: when a batch is already running,
+       uploadFiles() appends newly dropped files onto the end of the
+       active queue and opens the upload progress view. {% endcomment %}
     <div class="upload-drop-overlay__card">
-      <i class="ti" :class="uploadState ? 'ti-hourglass-high' : 'ti-cloud-upload'"></i>
+      <i class="ti" :class="uploadState ? 'ti-playlist-add' : 'ti-cloud-upload'"></i>
       <p
         class="upload-drop-overlay__title"
-        x-text="uploadState ? 'Upload already in progress' : 'Drop to upload'"
+        x-text="uploadState ? 'Drop to add to this upload' : 'Drop to upload'"
       ></p>
       <p
         class="muted-label m-0"
         x-text="uploadState
-          ? 'Wait for the current batch to finish, then drop these again.'
+          ? 'These files will be queued after the current file.'
           : 'Images and videos are added to Enabled.'"
       ></p>
     </div>

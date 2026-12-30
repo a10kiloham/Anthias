@@ -3010,3 +3010,24 @@ def test_playing_tab_marks_what_is_shuffled(client: Client) -> None:
             reverse('anthias_app:playing_partial')
         ).content.decode()
     assert 'Shuffle is on for Enabled' in body
+
+
+@pytest.mark.django_db
+def test_assets_page_uses_consistent_controls_and_mid_batch_drop_copy(
+    client: Client,
+) -> None:
+    """Playlist active-hours pickers use the shared .weekday-picker
+    pills, bulk-bar destination dropdowns use .app-select, the header
+    action uses sentence case, and the mid-batch drop overlay reflects
+    upload queueing rather than telling the operator to wait."""
+    lobby = _top_level('Lobby')
+    body = client.get(reverse('anthias_app:assets')).content.decode()
+
+    card = _card(body, lobby)
+    assert 'weekday-picker weekday-picker--compact' in card
+    assert '<label class="weekday">' in card
+    assert 'id="bulk-move-target" class="app-select"' in body
+    assert 'id="bulk-add-target" class="app-select"' in body
+    assert '<span>Add asset</span>' in body
+    assert 'Drop to add to this upload' in body
+    assert 'Upload already in progress' not in body

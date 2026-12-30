@@ -1281,6 +1281,7 @@ def test_screens_page_puts_requests_first_and_badges_the_tab(
     assert 'id="screens-empty"' not in html
     assert 'id="join-information" open' not in html
     assert 'class="app-tab-badge"' in html
+    assert 'aria-current="page"' in html
     assert 'Waiting for approval' in html
 
 

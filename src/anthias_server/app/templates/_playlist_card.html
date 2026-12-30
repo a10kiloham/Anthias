@@ -134,15 +134,17 @@
                value="{{ playlist.play_time_to|time:'H:i' }}">
       </label>
       <fieldset class="playlist-settings__days">
-        <legend>On</legend>
-        {% for day_num, day_label in week_days %}
-        <label>
-          <input type="checkbox" class="app-check-input" name="play_days"
-                 value="{{ day_num }}"
-                 {% if day_num in playlist.get_play_days %}checked{% endif %}>
-          {{ day_label }}
-        </label>
-        {% endfor %}
+        <legend>Active days</legend>
+        <div class="weekday-picker weekday-picker--compact">
+          {% for day_num, day_label in week_days %}
+          <label class="weekday">
+            <input type="checkbox" name="play_days"
+                   value="{{ day_num }}"
+                   {% if day_num in playlist.get_play_days %}checked{% endif %}>
+            <span>{{ day_label }}</span>
+          </label>
+          {% endfor %}
+        </div>
       </fieldset>
       <button type="submit" class="app-btn app-btn-primary app-btn-pill">Save</button>
       <p class="playlist-card__hint m-0">Leave the times empty to play all day.</p>

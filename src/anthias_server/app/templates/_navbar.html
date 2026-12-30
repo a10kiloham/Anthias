@@ -66,6 +66,7 @@
           <a
             href="{% url 'controller:screens' %}"
             class="app-tab-link {% if active_nav == 'screens' %}active{% endif %}"
+            {% if active_nav == 'screens' %}aria-current="page"{% endif %}
             @click="open = false"
           >
             <i class="ti ti-devices"></i>

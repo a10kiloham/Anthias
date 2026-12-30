@@ -203,6 +203,7 @@ PAIRS: list[tuple[str, str]] = [
     # Filled controls: label against the fill it sits on.
     ('--color-accent-text', '--color-accent'),
     ('--color-accent-text', '--color-accent-strong'),
+    ('--color-accent-text', '--color-success'),
     ('--color-on-danger', '--color-danger-fill'),
     ('--color-on-danger', '--color-danger-fill-hover'),
     ('--color-on-danger', '--color-danger-fill-active'),
@@ -489,6 +490,25 @@ def test_source_globs_match_files() -> None:
     )
 
 
+def test_production_dockerfile_copies_all_tailwind_source_trees() -> None:
+    """Every directory scanned by @source in tailwind.css must be
+    copied into bun-builder in docker/Dockerfile.server.j2 before
+    `RUN bun run build`, otherwise utilities used only in that tree
+    (such as text-right in controller/templates) vanish in production."""
+    dockerfile = (REPO / 'docker/Dockerfile.server.j2').read_text()
+    before_build = dockerfile.split('RUN bun run build', 1)[0]
+    missing = []
+    for pattern in _SOURCE.findall(ENTRY.read_text()):
+        base_str = pattern.split('*', 1)[0].rstrip('/') or '.'
+        resolved = (ENTRY.parent / base_str).resolve().relative_to(REPO)
+        if resolved.as_posix() not in before_build:
+            missing.append(f'  {pattern} -> {resolved.as_posix()}')
+    assert not missing, (
+        'Tailwind @source directories missing from bun-builder COPY in '
+        'docker/Dockerfile.server.j2:\n' + '\n'.join(missing)
+    )
+
+
 # Four digits means the old Bootstrap-era ladder (1040/1050/1060/1080/
 # 1090/1100). Small numbers are left alone on purpose: a local stacking
 # context legitimately uses 0/1/2, and the map's pin sits at 500 to
@@ -631,4 +651,28 @@ def test_every_fill_in_a_ramp_carries_its_ink(theme: str) -> None:
     assert not failures, (
         f'Fill rungs below {AA}:1 in the {theme} theme:\n'
         + '\n'.join(failures)
+    )
+
+
+_COLOR_REF = re.compile(r'var\((--color-[a-z0-9-]+)')
+
+
+def test_no_unknown_color_tokens_in_scss() -> None:
+    """Every var(--color-*) read in SCSS must resolve to a declared token."""
+    known = set(_light_tokens())
+    offenders = []
+    for sheet in _stylesheets():
+        if sheet.suffix != '.scss':
+            continue
+        for lineno, line in enumerate(sheet.read_text().splitlines(), 1):
+            if line.lstrip().startswith(('//', '*', '/*')):
+                continue
+            for match in _COLOR_REF.finditer(line):
+                name = match[1]
+                if name not in known:
+                    offenders.append(
+                        f'  {sheet.relative_to(REPO)}:{lineno} {name}'
+                    )
+    assert not offenders, (
+        'Unknown --color-* token referenced in SCSS:\n' + '\n'.join(offenders)
     )

@@ -36,7 +36,7 @@
       </button>
       <span class="bulk-bar__group">
         <label class="sr-only" for="bulk-move-target">List to move or copy to</label>
-        <select id="bulk-move-target" class="app-input" x-model="bulkTarget">
+        <select id="bulk-move-target" class="app-select" x-model="bulkTarget">
           <template x-for="t in targets" :key="t.playlist_id">
             <option :value="t.playlist_id" :selected="t.playlist_id === bulkTarget" x-text="'– '.repeat(t.depth) + t.label"></option>
           </template>
@@ -55,7 +55,7 @@
     <div class="bulk-bar__actions" x-show="selectedIds.length">
       <span class="bulk-bar__group">
         <label class="sr-only" for="bulk-add-target">List to add to</label>
-        <select id="bulk-add-target" class="app-input" x-model="bulkTarget">
+        <select id="bulk-add-target" class="app-select" x-model="bulkTarget">
           <template x-for="t in targets" :key="t.playlist_id">
             <option :value="t.playlist_id" :selected="t.playlist_id === bulkTarget" x-text="'– '.repeat(t.depth) + t.label"></option>
           </template>
